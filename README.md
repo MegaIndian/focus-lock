@@ -70,3 +70,7 @@ python focus_lock.py install | uninstall
 - Phones aren't covered.
 - An admin can always remove it. The friction is the point, not a cage.
 - Apps running as admin can't be minimised by the guard (a Windows rule).
+
+## License
+
+MIT, see `LICENSE`.
