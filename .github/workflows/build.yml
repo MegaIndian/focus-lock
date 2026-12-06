@@ -1,0 +1,99 @@
+name: Build Windows app
+
+# Every push builds FocusLockSetup.exe and tests it on a clean Windows machine
+# (install, block a site, unblock, uninstall). A v* tag also publishes it as a release.
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Version
+        id: ver
+        run: |
+          $v = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.Substring(1) } else { "0.0.0-dev.$env:GITHUB_RUN_NUMBER" }
+          (Get-Content focus_lock.py -Raw) -replace '__version__ = "[^"]*"', "__version__ = `"$v`"" | Set-Content focus_lock.py -NoNewline -Encoding utf8
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Self-test (source)
+        timeout-minutes: 3
+        run: python focus_lock.py selftest
+
+      - name: Build app (PyInstaller)
+        timeout-minutes: 10
+        run: |
+          python -m pip install --quiet pyinstaller==6.11.1 pillow==11.0.0
+          python packaging/make_icon.py
+          pyinstaller --noconfirm --clean --windowed --onedir --name FocusLock `
+            --icon packaging/focuslock.ico --add-data "config.example.json;." focus_lock.py
+          if (-not (Test-Path dist/FocusLock/FocusLock.exe)) { throw "no FocusLock.exe" }
+
+      - name: Build installer (Inno Setup)
+        timeout-minutes: 5
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc /Qp "/DAppVersion=${{ steps.ver.outputs.version }}" packaging\FocusLock.iss
+          if ($LASTEXITCODE) { throw "ISCC failed" }
+          Get-Item dist/FocusLockSetup.exe | Format-List Name, Length
+
+      - name: Test install, block, uninstall
+        timeout-minutes: 8
+        run: |
+          function WaitFor([scriptblock]$ok, [int]$secs, [string]$what) {
+            for ($i = 0; $i -lt $secs; $i++) { if (& $ok) { Write-Host "ok: $what"; return }; Start-Sleep 1 }
+            throw "timed out: $what"
+          }
+          $hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
+          $exe = "$env:ProgramFiles\Focus Lock\FocusLock.exe"
+          $data = "$env:ProgramData\FocusLock"
+
+          Start-Process dist\FocusLockSetup.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup.log' -Wait
+          Get-Content setup.log -Tail 15
+          WaitFor { Test-Path $exe } 30 "app installed"
+          WaitFor { (schtasks /Query /TN "Focus Lock" 2>$null) -ne $null } 30 "service task"
+          WaitFor { (schtasks /Query /TN "Focus Lock Guard" 2>$null) -ne $null } 30 "guard task"
+          WaitFor { Test-Path "$data\status.json" } 60 "service running"
+          Get-Content "$data\status.json"
+
+          Start-Process $exe 'start 2' -Wait
+          WaitFor { Select-String -Path $hosts -Pattern 'youtube.com' -Quiet } 30 "youtube blocked"
+          WaitFor { (Get-Content "$data\status.json" -Raw | ConvertFrom-Json).active } 30 "status active"
+          Get-Content "$data\sessions.csv" -ErrorAction SilentlyContinue
+
+          Start-Process "$env:ProgramFiles\Focus Lock\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
+          WaitFor { -not (Select-String -Path $hosts -Pattern 'Focus Lock' -Quiet) } 60 "hosts cleaned"
+          WaitFor { (schtasks /Query /TN "Focus Lock" 2>$null) -eq $null } 30 "service task removed"
+          WaitFor { -not (Test-Path $exe) } 60 "app removed"
+          if (Test-Path "$data\errors.log") { Get-Content "$data\errors.log"; throw "errors.log written" }
+          $global:LASTEXITCODE = 0  # schtasks /Query on a removed task exits 1; that was the point
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FocusLockSetup-${{ steps.ver.outputs.version }}
+          path: dist/FocusLockSetup.exe
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME dist/FocusLockSetup.exe --title "Focus Lock $env:GITHUB_REF_NAME" `
+            --notes "Download **FocusLockSetup.exe** and run it. It installs everything (no Python needed). Updating: run the newer FocusLockSetup.exe; your sites, sets and modes are kept."

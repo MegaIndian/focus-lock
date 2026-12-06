@@ -5,3 +5,7 @@ NOTES.md
 __pycache__/
 _preview/
 .DS_Store
+build/
+dist/
+*.spec
+packaging/focuslock.ico

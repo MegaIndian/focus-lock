@@ -37,7 +37,11 @@ from pathlib import Path
 
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
-HERE = Path(__file__).resolve().parent
+# Packaged app (PyInstaller): FocusLock.exe runs every part (window, service, guard); bundled files sit in _MEIPASS.
+FROZEN = bool(getattr(sys, "frozen", False))
+HERE = Path(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent)
+__version__ = "1.0.0"
+RELEASES_URL = "https://github.com/MegaIndian/focus-lock/releases/latest"
 TASK_NAME = "Focus Lock"
 MAC_LABEL = "com.focuslock.daemon"
 MARK_BEGIN = "# >>> Focus Lock (managed, do not edit) >>>"
@@ -667,7 +671,7 @@ GUARD_TASK = "Focus Lock Guard"
 GUARD_BEAT = "guard.beat"  # in REQUESTS (users may write there); not .json so the service ignores it
 # Never pushed back: Windows' own screens, Start/search, Task Manager (to end a frozen app), Focus Lock itself.
 ALWAYS_OK = {"shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe",
-             "lockapp.exe", "consent.exe", "logonui.exe", "taskmgr.exe", "pythonw.exe", "python.exe",
+             "lockapp.exe", "consent.exe", "logonui.exe", "taskmgr.exe", "pythonw.exe", "python.exe", "focuslock.exe",
              "credentialuibroker.exe", "loginwindow", "python", "python3", "dock", "systemuiserver"}
 DESKTOP_CLASSES = {"progman", "workerw"}
 TASKBAR_CLASSES = {"shell_traywnd", "shell_secondarytraywnd"}
@@ -882,6 +886,10 @@ def guard():
 
 def start_guard():
     """Start the guard as this user (the window calls this; a second copy exits by itself)."""
+    if FROZEN:
+        kw = {"creationflags": 0x00000008 | 0x00000200} if IS_WIN else {"start_new_session": True}
+        subprocess.Popen([sys.executable, "guard"], close_fds=True, **kw)
+        return
     script = HOME / "focus_lock.py" if (HOME / "focus_lock.py").exists() else Path(__file__)
     if IS_WIN:
         subprocess.Popen([pythonw(), str(script), "guard"], cwd=str(script.parent),
@@ -1644,6 +1652,9 @@ def ui():
 
     def check_update_bg():
         """Look at the source folder off the main thread (a sleeping share can take seconds to answer)."""
+        if FROZEN:  # the packaged app updates from its download page instead
+            upd["state"] = "same"
+            return
         if upd["checking"]:
             return
         upd["checking"] = True
@@ -1658,6 +1669,13 @@ def ui():
         threading.Thread(target=work, daemon=True).start()
 
     def do_update():
+        if FROZEN:
+            import webbrowser
+            messagebox.showinfo("Focus Lock", f"You have version {__version__}.\n\nThe download page opens next: "
+                                              "run the newest FocusLockSetup.exe to update. Your sites, sets and "
+                                              "modes are kept, and a running session keeps going.")
+            webbrowser.open(RELEASES_URL)
+            return
         if upd["busy"]:
             return
         state, src = update_check()
@@ -1745,6 +1763,12 @@ def relaunch_elevated(args, source=None, pause="--pause", quiet=False):
     """Windows: copy the source folder's files somewhere local (an elevated process may not see the share)
     and rerun as admin. Returns False if the permission box was declined."""
     import ctypes
+    if FROZEN:  # the app is already on this computer: just ask Windows to run it as admin
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, " ".join(args),
+                                                 str(Path(sys.executable).parent), 1)
+        if rc <= 32 and not quiet:
+            sys.exit("Windows did not give admin rights (the permission box was declined).")
+        return rc > 32
     src = Path(source) if source else HERE
     tmp = Path(tempfile.gettempdir()) / "FocusLock-setup"
     if tmp.exists():
@@ -1768,6 +1792,13 @@ def relaunch_elevated(args, source=None, pause="--pause", quiet=False):
     return True
 
 
+def self_cmd(*args):
+    """(program, arguments) that run this Focus Lock with `args`: the installed .exe, or pythonw + the copied script."""
+    if FROZEN:
+        return sys.executable, " ".join(args)
+    return pythonw(), f'"{HOME / "focus_lock.py"}" ' + " ".join(args)
+
+
 def pythonw():
     p = Path(sys.executable)
     w = p.with_name("pythonw.exe")
@@ -1776,7 +1807,7 @@ def pythonw():
 
 TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>Blocks distracting sites and apps during focus time. Remove with: python focus_lock.py uninstall</Description></RegistrationInfo>
+  <RegistrationInfo><Description>Blocks distracting sites and apps during focus time. Remove from Settings, Apps (or: focus_lock.py uninstall)</Description></RegistrationInfo>
   <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
@@ -1815,12 +1846,16 @@ def xml_escape(s):
 def install(source=None):
     HOME.mkdir(parents=True, exist_ok=True)
     REQUESTS.mkdir(exist_ok=True)
-    shutil.copy2(__file__, HOME / "focus_lock.py")
     src_cfg = src_config()
+    if not FROZEN:  # the packaged app stays where the installer put it; nothing to copy
+        shutil.copy2(__file__, HOME / "focus_lock.py")
     try:  # the Update button compares this with the source folder later
-        write_json(installed_info_path(), {
-            "source": str(source or HERE), "sha": file_sha(HOME / "focus_lock.py"),
-            "cfg_sha": file_sha(src_cfg) if src_cfg.exists() else None, "at": iso(now())})
+        if FROZEN:
+            info = {"source": "app", "version": __version__, "exe": sys.executable, "at": iso(now())}
+        else:
+            info = {"source": str(source or HERE), "sha": file_sha(HOME / "focus_lock.py"),
+                    "cfg_sha": file_sha(src_cfg) if src_cfg.exists() else None, "at": iso(now())}
+        write_json(installed_info_path(), info)
     except OSError as e:
         print(f"Could not record the install source (Update button): {e}")
     if src_cfg.exists() and src_cfg.resolve() != CONFIG.resolve():
@@ -1843,8 +1878,8 @@ def install(source=None):
         # Users may drop request files; only admins can change the program or config.
         run(["icacls", str(REQUESTS), "/grant", "*S-1-5-32-545:(OI)(CI)M"])
         run(["schtasks", "/End", "/TN", TASK_NAME])
-        xml = TASK_XML.format(cmd=xml_escape(pythonw()),
-                              args=xml_escape(f'"{HOME / "focus_lock.py"}" daemon'),
+        exe, a = self_cmd("daemon")
+        xml = TASK_XML.format(cmd=xml_escape(exe), args=xml_escape(a),
                               wd=xml_escape(str(HOME)))
         xml_file = HOME / "task.xml"
         xml_file.write_text(xml, encoding="utf-16")
@@ -1853,8 +1888,8 @@ def install(source=None):
             sys.exit("Could not create the scheduled task: " + (r.stderr or r.stdout))
         run(["schtasks", "/Run", "/TN", TASK_NAME])
         # The guard (keeps a focus mode's app in front) must run as the signed-in user, not SYSTEM.
-        gxml = GUARD_XML.format(cmd=xml_escape(pythonw()),
-                                args=xml_escape(f'"{HOME / "focus_lock.py"}" guard'),
+        exe, a = self_cmd("guard")
+        gxml = GUARD_XML.format(cmd=xml_escape(exe), args=xml_escape(a),
                                 wd=xml_escape(str(HOME)))
         gfile = HOME / "guard-task.xml"
         gfile.write_text(gxml, encoding="utf-16")
@@ -1862,12 +1897,15 @@ def install(source=None):
         if r.returncode:
             print("Could not create the guard task (focus modes still work from the window): " + (r.stderr or r.stdout))
         public = Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "Desktop" / "Focus Lock.lnk"
+        if FROZEN:  # the installer makes the Start menu and desktop shortcuts (replacing the Python one)
+            print(f"Installed Focus Lock {__version__}. Service: Task Scheduler '{TASK_NAME}' (SYSTEM).")
         ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}');"
               "$s.TargetPath='{exe}';$s.Arguments='\"{py}\" ui';$s.WorkingDirectory='{wd}';"
               "$s.IconLocation='%SystemRoot%\\System32\\imageres.dll,77';$s.Save()").format(
             lnk=public, exe=pythonw(), py=HOME / "focus_lock.py", wd=HOME)
-        run(["powershell", "-NoProfile", "-Command", ps])
-        print(f"Installed. Service: Task Scheduler '{TASK_NAME}' (SYSTEM). Shortcut: {public}")
+        if not FROZEN:
+            run(["powershell", "-NoProfile", "-Command", ps])
+            print(f"Installed. Service: Task Scheduler '{TASK_NAME}' (SYSTEM). Shortcut: {public}")
     elif IS_MAC:
         os.chmod(REQUESTS, 0o1777)
         plist = Path(f"/Library/LaunchDaemons/{MAC_LABEL}.plist")
@@ -2136,7 +2174,7 @@ def main():
             print(__doc__)
         failed = False
     finally:
-        if IS_WIN and (pause or (pause_on_error and failed)):
+        if IS_WIN and sys.stdin and (pause or (pause_on_error and failed)):
             input("\nPress Enter to close.")
 
 

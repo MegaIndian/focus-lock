@@ -22,19 +22,24 @@ One Python file, standard library only (Python 3.8+). The window uses a dark des
 
 ## Install
 
-Windows:
+**Windows: download [FocusLockSetup.exe](https://github.com/MegaIndian/focus-lock/releases/latest) and run it.** That's everything: Python is bundled, and the installer sets up the app, the background service, the guard and the Start menu and desktop shortcuts, then opens the window.
+
+- Windows asks for admin permission once (the service edits the hosts file).
+- The download isn't code-signed yet, so SmartScreen may say "Windows protected your PC": click **More info**, then **Run anyway**.
+- **Updating:** run a newer FocusLockSetup.exe over the old one (the window's **Update** button opens the download page). Your sites, sets, modes and session log are kept, and a running focus session keeps going.
+- **Removing:** Settings, Apps, Focus Lock, Uninstall. Sites unblock at once; the session log and config stay in `C:\ProgramData\FocusLock`.
+
+### From source (Windows or macOS)
 
 1. Install Python 3 from python.org.
 2. Copy `config.example.json` to `config.json` and edit it if you like (sites, sets, modes, stop sentence). Without a `config.json` the example is used.
-3. Double-click **Install Focus Lock.bat** and approve the admin prompt. A **Focus Lock** shortcut appears on the desktop.
+3. Windows: double-click **Install Focus Lock.bat** and approve the admin prompt. macOS: `sudo python3 focus_lock.py install` (a LaunchDaemon; hosts file only, no browser policy).
 
-**Updating.** The window's **Update** button (top right) checks the folder Focus Lock was installed from every minute and turns blue (*Update available*) when `focus_lock.py` or `config.json` there has changed. Click it, approve the one Windows permission box, and the window reopens on the new version; a running focus session keeps going. The first install records the folder in `installed.json`; an older install asks you to pick the folder once.
+When installed from a folder, the window's **Update** button checks that folder every minute and turns blue (*Update available*) when `focus_lock.py` or `config.json` there has changed; click it, approve the Windows permission box, and the window reopens on the new version. **Remove Focus Lock.bat** removes the tasks, shortcut, hosts lines and browser policy (the session log is kept).
 
-Re-run the installer after editing `config.json`; what you added or ticked in the window is kept. **Remove Focus Lock.bat** removes the tasks, shortcut, hosts lines and browser policy (the session log is kept).
+### Building the installer
 
-macOS: `sudo python3 focus_lock.py install` installs a LaunchDaemon (hosts file only, no browser policy).
-
-Files live in `C:\ProgramData\FocusLock` (Windows) once installed.
+Every push runs `.github/workflows/build.yml` on Windows: self-test, PyInstaller app (`FocusLock.exe`, one exe that is the window, the service and the guard), Inno Setup installer (`packaging/FocusLock.iss`), then a real install, block, unblock and uninstall on the runner. Pushing a `v1.2.3` tag publishes the installer as a release.
 
 ## Commands
 
