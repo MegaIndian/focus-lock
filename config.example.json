@@ -145,5 +145,8 @@
         "Finder"
       ]
     }
+  ],
+  "never_block": [
+    "T3 Code"
   ]
 }

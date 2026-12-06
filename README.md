@@ -10,6 +10,7 @@ One Python file, standard library only (Python 3.8+). The window uses a dark des
 - **Tick what to block.** One row per thing: YouTube, TikTok, Instagram, Reddit, X / Twitter, Twitch, Netflix, 9gag, Discord, Steam, Epic Games. Rows can cover websites and Windows apps (Discord, Steam and Epic are closed every 5 s while on). **Add website** adds your own. Ticking works any time; unticking only between sessions.
 - **Sets.** Save the boxes ticked now under a name (ships with *Deep work* and *Light*). Mid-session a set can only add blocks.
 - **Focus modes.** "What are you focusing on?" *Editing* opens DaVinci Resolve and keeps it in front for the whole session: any other app brought forward is minimised and the mode's app comes back within half a second. File Explorer, Task Manager and Start stay usable. **Add app...** makes your own mode for any program.
+- **Never blocked.** Apps you list here (T3 Code to start with) stay usable in every focus mode and are never closed, even mid-session. Adding one waits until no session is running; removing one works any time.
 - **Stop early.** Type the sentence in `stop_phrase`; sites unblock `stop_wait_minutes` later.
 - **Session log.** Every session goes in `sessions.csv` (date, start, end, minutes, kind, ended early).
 
@@ -60,6 +61,7 @@ python focus_lock.py install | uninstall
 | `groups` | Tick-box rows: `name`, `sites`, `apps` (process names), `on` |
 | `presets` | Named sets: lists of group names |
 | `modes` | Focus modes: `name`, `app_name`, `windows` (path to the .exe), `mac` (app name), `allow` (other apps allowed in front) |
+| `never_block` | Apps no focus mode pushes back and no tick box closes (default `["T3 Code"]`; case, `.exe` and a trailing `(...)` ignored) |
 | `stop_phrase`, `stop_wait_minutes` | What to type to stop early, and the wait after |
 | `max_focus_minutes` | Longest session allowed |
 | `schedule` | Optional automatic blocks, e.g. `[{"days": "Mon-Fri", "from": "10:00", "to": "12:30"}]`; empty = only when you start it |

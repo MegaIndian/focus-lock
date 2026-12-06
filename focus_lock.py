@@ -251,6 +251,7 @@ def load_config(path=None):
     cfg.setdefault("stop_phrase", "I am choosing to stop focusing")
     cfg.setdefault("max_focus_minutes", 720)
     cfg.setdefault("modes", [])
+    cfg.setdefault("never_block", list(NEVER_BLOCK_DEFAULT))
     return cfg
 
 
@@ -404,6 +405,22 @@ def handle_requests(cfg, st, t):
                 continue
             cfg["modes"].remove(m)
             st["config_dirty"] = True
+        elif act == "never_add":
+            name = app_label((req.get("name") or "").strip())[:60]
+            if not name:
+                continue
+            if st.get("session_start"):
+                st["refused"] = f"{name} can be added to Never blocked once this focus session ends"
+                continue
+            if app_key(name) not in {app_key(x) for x in cfg["never_block"]}:
+                cfg["never_block"].append(name)
+                st["config_dirty"] = True
+        elif act == "never_remove":
+            k = app_key(req.get("name") or "")
+            keep = [x for x in cfg["never_block"] if app_key(x) != k]
+            if len(keep) != len(cfg["never_block"]):
+                cfg["never_block"] = keep
+                st["config_dirty"] = True
         elif act == "stop":
             if req.get("phrase", "").strip().lower() != cfg["stop_phrase"].strip().lower():
                 continue
@@ -596,7 +613,9 @@ def running_processes():
     return {Path(line.strip()).name.lower() for line in r.stdout.splitlines() if line.strip()}
 
 
-def close_apps(apps):
+def close_apps(apps, never=()):
+    keep = {app_key(x) for x in never}
+    apps = [a for a in apps if app_key(a) not in keep]
     if not apps:
         return []
     running = running_processes()
@@ -654,7 +673,7 @@ def tick(cfg, st, t, hosts_file=None, do_policy=True, do_apps=True, cfg_path=Non
             note_error(f"policy: {e}")
     if changed and not hosts_file:
         flush_dns()
-    closed = close_apps(cfg["apps"]) if active and do_apps else []
+    closed = close_apps(cfg["apps"], cfg["never_block"]) if active and do_apps else []
     # session bookkeeping
     if active and not st.get("session_start"):
         st["session_start"], st["session_kind"], st["ended_early"] = iso(t), kind, False
@@ -673,6 +692,7 @@ def tick(cfg, st, t, hosts_file=None, do_policy=True, do_apps=True, cfg_path=Non
         "groups": cfg["groups"],
         "presets": cfg["presets"],
         "modes": cfg["modes"],
+        "never_block": cfg["never_block"],
         "mode": mode,
         "session_start": st.get("session_start"),
         "note": st.pop("refused", None),
@@ -688,6 +708,8 @@ GUARD_BEAT = "guard.beat"  # in REQUESTS (users may write there); not .json so t
 ALWAYS_OK = {"shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe",
              "lockapp.exe", "consent.exe", "logonui.exe", "taskmgr.exe", "pythonw.exe", "python.exe", "focuslock.exe",
              "credentialuibroker.exe", "loginwindow", "python", "python3", "dock", "systemuiserver"}
+# Never blocked (Sahil, 2026-12-06): apps no mode pushes back and no tick box closes. Edited in the window.
+NEVER_BLOCK_DEFAULT = ["T3 Code"]
 DESKTOP_CLASSES = {"progman", "workerw"}
 TASKBAR_CLASSES = {"shell_traywnd", "shell_secondarytraywnd"}
 
@@ -702,6 +724,14 @@ def app_label(path):
     return name
 
 
+def app_key(name):
+    """One name per app on both computers: 'T3 Code (Beta).exe', 't3 code (beta)', 'T3 Code' -> 't3 code'."""
+    k = app_label(name or "").strip().lower()
+    if k.endswith(")") and " (" in k:
+        k = k[: k.rindex(" (")]
+    return k.strip()
+
+
 def mode_target(mode, win=None):
     """(what to launch, the process/app name to keep in front, lowercased) on this computer."""
     import ntpath
@@ -713,12 +743,12 @@ def mode_target(mode, win=None):
     return app, app_label(app).lower()
 
 
-def guard_action(fg_name, fg_class, target, allow):
+def guard_action(fg_name, fg_class, target, allow, never=()):
     """What to do about the window in front: 'ok', 'front' (bring the app back) or 'push' (minimise it too)."""
     if not fg_name:
         return "ok"
     fg = fg_name.lower()
-    if fg == target or fg in ALWAYS_OK:
+    if fg == target or fg in ALWAYS_OK or app_key(fg) in {app_key(x) for x in never}:
         return "ok"
     cls = (fg_class or "").lower()
     if fg == "explorer.exe" and cls in DESKTOP_CLASSES:
@@ -883,7 +913,7 @@ def guard():
                 desk.launch(launch)
                 launched = time.time()
             h, fg, cls = desk.foreground()
-            act = guard_action(fg, cls, target, mode.get("allow", []))
+            act = guard_action(fg, cls, target, mode.get("allow", []), s.get("never_block", NEVER_BLOCK_DEFAULT))
             if act == "push" and h:
                 desk.push_back(h)
             if act != "ok" and mine and (IS_WIN or time.time() - last_bring > 1.5):
@@ -1408,6 +1438,44 @@ def ui():
         Btn(brow, "Remove picked", command=remove_mode, kind="ghost", size="sm", state=state).pack(side="left",
                                                                                                    padx=(4, 0))
 
+    # ---- never blocked: apps every mode leaves alone and no tick box closes (T3 Code by default)
+    never_card = Card(page, "Never blocked", "works in every mode")
+    never_card.pack(fill="x", pady=(12, 0))
+    nrow = tk.Frame(never_card.body, bg=C["card"])
+    nrow.pack(fill="x")
+    never_now = {"key": None}
+
+    def never_add():
+        from tkinter import filedialog
+        if IS_WIN:
+            path = filedialog.askopenfilename(title="Pick the app that is never blocked",
+                                              filetypes=[("Programs", "*.exe"), ("Shortcuts", "*.lnk")],
+                                              initialdir=os.environ.get("ProgramFiles", "C:\\Program Files"))
+        else:
+            path = filedialog.askdirectory(title="Pick the app (in Applications)", initialdir="/Applications")
+        if path:
+            send("never_add", name=app_label(path))
+            soon()
+
+    def never_remove(name):
+        if messagebox.askyesno("Focus Lock", f"Take {name} off Never blocked? Focus modes will push it back again."):
+            send("never_remove", name=name)
+            soon()
+
+    def draw_never(names, active):
+        for w in nrow.winfo_children():
+            w.destroy()
+        if not names:
+            tk.Label(nrow, text="None. Every app except the mode's own is pushed back.", font=small,
+                     bg=C["card"], fg=C["faint"]).pack(side="left", padx=(0, 8))
+        for name in names:
+            chip = tk.Frame(nrow, bg=C["card"])
+            chip.pack(side="left", padx=(0, 6))
+            Btn(chip, "\u2713 " + name, kind="chip_on", size="sm").pack(side="left")
+            Btn(chip, "\u00d7", kind="ghost", size="sm", command=lambda n=name: never_remove(n)).pack(side="left")
+        Btn(nrow, "+ Add app...", command=never_add, kind="ghost", size="sm",
+            state="disabled" if active else "normal").pack(side="left")
+
     # ---- set a time
     time_card = Card(page, "Focus for how long, or until when?")
     time_card.pack(fill="x", pady=(12, 0))
@@ -1442,6 +1510,8 @@ def ui():
                                                   f"Use Add app... with the name {m['name']} to point at it.")
                 return
             others = ", ".join(a for a in m.get("allow", []) if a.lower().endswith(".exe") == IS_WIN)
+            never = ", ".join((last["s"] or {}).get("never_block", NEVER_BLOCK_DEFAULT))
+            others = ", ".join(x for x in (others, never) if x)
             msg += (f"\n\n{mode_app(m)} opens and stays in front. Any other app you switch to is "
                     f"minimised and {mode_app(m)} comes back" + (f" (allowed too: {others})." if others else "."))
         if not messagebox.askyesno("Focus Lock", msg):
@@ -1634,6 +1704,11 @@ def ui():
         if mkey != modes_now["key"]:
             modes_now["list"], modes_now["key"] = modes, mkey
             draw_modes(modes, active, cur)
+        never = s.get("never_block", NEVER_BLOCK_DEFAULT)
+        nkey = json.dumps([never, active])
+        if nkey != never_now["key"]:
+            never_now["key"] = nkey
+            draw_never(never, active)
         if cur and active and guard_quiet():
             start_guard()  # it was closed; a second copy would exit at once anyway
         groups = s.get("groups") or groups_from_lists(s.get("sites", []), s.get("apps", []))
@@ -2116,6 +2191,21 @@ def selftest():
                           ("ApplicationFrameHost.exe", "", "push")]:
         assert guard_action(fg, cls, "resolve.exe", allow) == want, (fg, cls)
     assert guard_action("finder", "", "davinci resolve", allow) == "ok"
+    # never blocked: T3 Code by default, any spelling, on both computers, in every mode; tick boxes don't close it
+    assert cfg["never_block"] == ["T3 Code"], cfg["never_block"]
+    for fg in ("T3 Code.exe", "t3 code (beta).exe", "t3 code (beta)", "t3 code"):
+        assert guard_action(fg, "Chrome_WidgetWin_1", "resolve.exe", allow, cfg["never_block"]) == "ok", fg
+    assert guard_action("T3 Code.exe", "", "resolve.exe", allow, []) == "push"
+    assert app_key("C:\\Users\\x\\AppData\\Local\\Programs\\T3 Code\\T3 Code (Beta).exe") == "t3 code"
+    assert close_apps(["T3 Code (Beta).exe"], ["T3 Code"]) == []
+    t4 = t3 + dt.timedelta(minutes=92)
+    (REQUESTS / "n1.json").write_text(json.dumps({"action": "never_add", "name": "C:\\Apps\\Obsidian.exe"}))
+    s = tick(cfg, st, t4, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert s["active"] and "Obsidian" not in cfg["never_block"] and "focus session ends" in (s["note"] or ""), s["note"]
+    (REQUESTS / "n2.json").write_text(json.dumps({"action": "never_remove", "name": "t3 code (beta)"}))
+    s = tick(cfg, st, t4, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert cfg["never_block"] == [] and s["never_block"] == [], "removing is always allowed"
+    cfg["never_block"] = ["T3 Code"]
     assert guard_action("google chrome", "", "davinci resolve", allow) == "push"
     assert app_label("C:\\Program Files\\Blackmagic Design\\DaVinci Resolve\\Resolve.exe") == "Resolve"
     assert app_label("/Applications/DaVinci Resolve.app") == "DaVinci Resolve"
