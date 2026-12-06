@@ -47,7 +47,8 @@ RELEASES_API = "https://api.github.com/repos/MegaIndian/focus-lock/releases/late
 DOWNLOAD_PREFIX = "https://github.com/MegaIndian/focus-lock/releases/download/"
 SETUP_NAME = "FocusLockSetup.exe"
 UPDATE_TASK = "Focus Lock Update"
-UPDATE_EVERY = 6 * 3600  # the service looks for a new release this often (and 2 minutes after it starts)
+UPDATE_EVERY = 3600  # the service looks for a new release this often, 2 minutes after it starts,
+CHECK_ON_OPEN = 300  # and when the window opens if its last look is older than this (seconds)
 TASK_NAME = "Focus Lock"
 MAC_LABEL = "com.focuslock.daemon"
 MARK_BEGIN = "# >>> Focus Lock (managed, do not edit) >>>"
@@ -224,7 +225,7 @@ def finish_update(upd):
         note_error("update: " + upd["error"])
 
 
-def auto_update(upd, status, forced):
+def auto_update(upd, status, forced, check=False):
     """Service loop, every pass: start a check or an install in the background when it's time."""
     if not (FROZEN and IS_WIN) or "-" in __version__ or upd.get("thread") and upd["thread"].is_alive():
         return  # (a dev build from CI never replaces itself)
@@ -232,7 +233,7 @@ def auto_update(upd, status, forced):
         finish_update(upd)  # still here 10 minutes later: the installer failed
         return
     newer = upd.get("latest") and ver_tuple(upd["latest"]) > ver_tuple(__version__)
-    due = time.time() - upd.get("checked", 0) > UPDATE_EVERY
+    due = time.time() - upd.get("checked", 0) > (CHECK_ON_OPEN if check else UPDATE_EVERY)
     install_now = newer and (forced or not status.get("active")) and upd.get("state") != "failed"
     if not (forced or due or install_now):
         return
@@ -574,6 +575,8 @@ def handle_requests(cfg, st, t):
         act = req.get("action")
         if act == "update_now":
             st["update_now"] = True
+        elif act == "check_update":
+            st["check_update"] = True  # the window just opened: look at GitHub if the last look is old
         elif act == "start" and req.get("pomodoro") is not None:
             cur = parse(st.get("manual_until"))
             if (cur and cur > t) or st.get("session_start"):
@@ -1307,7 +1310,7 @@ def daemon():
             st = read_json(STATE, {})
             # a click from the window: answer it at once; the app sweep (tasklist, slowest part) waits for the full pass
             status = tick(cfg, st, now(), do_apps=not woken)
-            auto_update(upd, status, bool(st.pop("update_now", False)))
+            auto_update(upd, status, bool(st.pop("update_now", False)), bool(st.pop("check_update", False)))
             status["update"] = {"version": __version__, "latest": upd.get("latest"),
                                 "state": upd.get("state"), "error": upd.get("error")}
             write_json(STATE, st)
@@ -2353,6 +2356,11 @@ def ui():
         root.after(500, wait, 240)  # up to 2 minutes for the permission click and install
 
     update_btn.configure(command=do_update)
+    if svc_update() is not None:
+        try:
+            send("check_update")  # a release made since the service's last look shows within seconds
+        except (SystemExit, OSError):
+            pass
     ticks = {"n": 0}
 
     def loop():
