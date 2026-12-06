@@ -11,6 +11,7 @@ One Python file, standard library only (Python 3.8+). The window uses a dark des
 - **Sets.** Save the boxes ticked now under a name (ships with *Deep work* and *Light*). Mid-session a set can only add blocks.
 - **Focus modes.** "What are you focusing on?" *Editing* opens DaVinci Resolve and keeps it in front for the whole session: any other app brought forward is minimised and the mode's app comes back within half a second. File Explorer, Task Manager and Start stay usable. **Add app...** makes your own mode for any program.
 - **Never blocked.** Apps you list here (T3 Code to start with) stay usable in every focus mode and are never closed, even mid-session. Adding one waits until no session is running; removing one works any time.
+- **Pomodoro.** Focus, break, repeat: 25 min on and 5 off for 4 rounds, a long break after every N rounds, or your own numbers (the 25 / 5 and 50 / 10 buttons fill them in). On a break the focus mode's app lets go; sites stay blocked unless you tick *Unblock sites on breaks*. A chime and a small note pop up at every switch. Your last numbers are remembered.
 - **Stop early.** Type the sentence in `stop_phrase`; sites unblock `stop_wait_minutes` later.
 - **Session log.** Every session goes in `sessions.csv` (date, start, end, minutes, kind, ended early).
 
@@ -48,6 +49,7 @@ Every push runs `.github/workflows/build.yml` on Windows: self-test, PyInstaller
 python focus_lock.py ui                         the window
 python focus_lock.py start 50                   focus for 50 minutes (or: start 3:30 pm)
 python focus_lock.py start 2h --mode Editing    focus mode
+python focus_lock.py pomodoro 25/5 x4           Pomodoro: focus/break minutes, rounds (--mode works too)
 python focus_lock.py stop                       ask to stop (unlocks after the wait)
 python focus_lock.py status
 python focus_lock.py selftest                   blocking logic on a scratch hosts file; safe anywhere
@@ -61,6 +63,7 @@ python focus_lock.py install | uninstall
 | `groups` | Tick-box rows: `name`, `sites`, `apps` (process names), `on` |
 | `presets` | Named sets: lists of group names |
 | `modes` | Focus modes: `name`, `app_name`, `windows` (path to the .exe), `mac` (app name), `allow` (other apps allowed in front) |
+| `pomodoro` | Last Pomodoro numbers: `work`, `short_break`, `long_break`, `long_every`, `rounds`, `free_breaks` |
 | `never_block` | Apps no focus mode pushes back and no tick box closes (default `["T3 Code"]`; case, `.exe` and a trailing `(...)` ignored) |
 | `stop_phrase`, `stop_wait_minutes` | What to type to stop early, and the wait after |
 | `max_focus_minutes` | Longest session allowed |

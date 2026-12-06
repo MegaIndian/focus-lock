@@ -393,11 +393,68 @@ def load_config(path=None):
     cfg.setdefault("max_focus_minutes", 720)
     cfg.setdefault("modes", [])
     cfg.setdefault("never_block", list(NEVER_BLOCK_DEFAULT))
+    cfg["pomodoro"] = pomo_clean(cfg.get("pomodoro"), int(cfg["max_focus_minutes"]))
     return cfg
 
 
 def find_mode(cfg, name):
     return next((m for m in cfg.get("modes", []) if m.get("name") == name), None) if name else None
+
+
+# ---------------------------------------------------------------- pomodoro: focus, break, repeat
+
+# Sahil, 2026-12-06: "25 minutes on, 5 minutes off ... or the person can decide."
+POMO_DEFAULT = {"work": 25, "short_break": 5, "long_break": 15, "long_every": 4, "rounds": 4,
+                "free_breaks": False}
+POMO_LIMITS = {"work": (1, 180), "short_break": (1, 60), "long_break": (1, 120), "long_every": (1, 12),
+               "rounds": (1, 24)}
+
+
+def pomo_clean(p, max_minutes=720):
+    """Whole numbers inside the limits; rounds cut so the whole run fits in max_focus_minutes."""
+    out = dict(POMO_DEFAULT)
+    for k, (lo, hi) in POMO_LIMITS.items():
+        try:
+            out[k] = max(lo, min(hi, int((p or {}).get(k, out[k]))))
+        except (TypeError, ValueError):
+            pass
+    out["free_breaks"] = bool((p or {}).get("free_breaks", out["free_breaks"]))
+    while out["rounds"] > 1 and pomo_total(out) > max_minutes:
+        out["rounds"] -= 1
+    return out
+
+
+def pomo_plan(p):
+    """[(phase, minutes, round)] from the first focus to the last: no break after the last round."""
+    segs = []
+    for r in range(1, p["rounds"] + 1):
+        segs.append(("focus", p["work"], r))
+        if r < p["rounds"]:
+            segs.append(("break", p["long_break"] if r % p["long_every"] == 0 else p["short_break"], r))
+    return segs
+
+
+def pomo_total(p):
+    return sum(m for _, m, _ in pomo_plan(p))
+
+
+def pomo_phase(p, t):
+    """Where a running pomodoro (p has 'start') is at time t: phase, round, rounds, phase_end, long."""
+    at = parse(p.get("start"))
+    if not at:
+        return None
+    for phase, mins, r in pomo_plan(p):
+        end = at + dt.timedelta(minutes=mins)
+        if t < end:
+            return {"phase": phase, "round": r, "rounds": p["rounds"], "phase_end": iso(end),
+                    "long": phase == "break" and mins == p["long_break"] and r % p["long_every"] == 0,
+                    "free_breaks": p.get("free_breaks", False)}
+        at = end
+    return None  # past the last round: plain focus (the session was made longer)
+
+
+def pomo_label(p):
+    return f"pomodoro {p['rounds']}x{p['work']}/{p['short_break']}"
 
 
 def domains(cfg):
@@ -512,6 +569,19 @@ def handle_requests(cfg, st, t):
         act = req.get("action")
         if act == "update_now":
             st["update_now"] = True
+        elif act == "start" and req.get("pomodoro") is not None:
+            cur = parse(st.get("manual_until"))
+            if (cur and cur > t) or st.get("session_start"):
+                st["refused"] = "A Pomodoro can start once this focus session ends"
+                continue
+            p = pomo_clean(req["pomodoro"], int(cfg["max_focus_minutes"]))
+            cfg["pomodoro"] = dict(p)  # remembered for next time
+            st["config_dirty"] = True
+            st["pomo"] = {**p, "start": iso(t)}
+            st["manual_until"] = iso(t + dt.timedelta(minutes=pomo_total(p)))
+            st["stop_at"] = None
+            want = req.get("mode")
+            st["mode"] = want if want and find_mode(cfg, want) else None
         elif act == "start":
             mins = max(1, min(int(req.get("minutes", 25)), int(cfg["max_focus_minutes"])))
             until = t + dt.timedelta(minutes=mins)
@@ -800,10 +870,18 @@ def tick(cfg, st, t, hosts_file=None, do_policy=True, do_apps=True, cfg_path=Non
     active, until, kind = decide(cfg, st, t)
     if not st.get("manual_until"):
         st["mode"] = None  # a mode lasts as long as the session that started it
+        st["pomo"] = None  # so does a pomodoro
+    pomo = pomo_phase(st["pomo"], t) if active and st.get("pomo") else None
+    if st.get("pomo"):
+        kind = kind.replace("focus now", pomo_label(st["pomo"]))
+    on_break = bool(pomo and pomo["phase"] == "break")
     mode = find_mode(cfg, st.get("mode")) if active else None
     if mode:
         kind = f"{kind}: {mode['name']}"
-    names = domains(cfg) if active else []
+    if on_break:
+        mode = None  # the guard lets go on a break; the mode's app comes back with the next round
+    blocking = active and not (on_break and pomo["free_breaks"])
+    names = domains(cfg) if blocking else []
     changed = False
     try:
         changed |= set_hosts(names, hosts_file)
@@ -816,7 +894,7 @@ def tick(cfg, st, t, hosts_file=None, do_policy=True, do_apps=True, cfg_path=Non
             note_error(f"policy: {e}")
     if changed and not hosts_file:
         flush_dns()
-    closed = close_apps(cfg["apps"], cfg["never_block"]) if active and do_apps else []
+    closed = close_apps(cfg["apps"], cfg["never_block"]) if blocking and do_apps else []
     # session bookkeeping
     if active and not st.get("session_start"):
         st["session_start"], st["session_kind"], st["ended_early"] = iso(t), kind, False
@@ -830,6 +908,7 @@ def tick(cfg, st, t, hosts_file=None, do_policy=True, do_apps=True, cfg_path=Non
         "stop_at": st.get("stop_at"), "closed_apps": closed,
         "next_block": iso(nb[0]) if nb else None,
         "stop_phrase": cfg["stop_phrase"], "stop_wait_minutes": cfg["stop_wait_minutes"],
+        "max_focus_minutes": cfg["max_focus_minutes"],
         "sites": cfg["sites"],
         "apps": cfg["apps"],
         "groups": cfg["groups"],
@@ -837,6 +916,9 @@ def tick(cfg, st, t, hosts_file=None, do_policy=True, do_apps=True, cfg_path=Non
         "modes": cfg["modes"],
         "never_block": cfg["never_block"],
         "mode": mode,
+        "pomodoro": pomo,
+        "session_mode": st.get("mode") if active else None,
+        "pomodoro_settings": cfg["pomodoro"],
         "session_start": st.get("session_start"),
         "note": st.pop("refused", None),
     }
@@ -1033,6 +1115,7 @@ def guard():
         return
     desk = WinDesk() if IS_WIN else MacDesk()
     session, launched, last_beat, last_bring = None, 0.0, 0.0, 0.0
+    pomo_seen = "?"  # first look: say nothing about a phase that was already running
     while True:
         if not REQUESTS.is_dir():
             return  # uninstalled
@@ -1053,6 +1136,7 @@ def guard():
                 pass
         s = read_json(STATUS, {})
         fresh = s.get("updated") and (now() - parse(s["updated"])).total_seconds() < 60
+        pomo_seen = pomo_announce(s, pomo_seen, bool(fresh))
         mode = s.get("mode") if fresh and s.get("active") else None
         if not mode:
             session = None
@@ -1081,6 +1165,85 @@ def guard():
                 pass
             time.sleep(2)
         time.sleep(0.4)
+
+
+def pomo_key(s):
+    p = s.get("pomodoro") if s.get("active") else None
+    return f"{s.get('session_start')}|{p['round']}|{p['phase']}" if p else None
+
+
+def pomo_message(s):
+    """(title, line) for the phase that just began, from a status dict."""
+    p = s.get("pomodoro")
+    if not p:
+        if s.get("active"):
+            return "Pomodoro done", f"All rounds done. Focus stays on until {parse(s['until']):%I:%M %p}."
+        return "Pomodoro over", "Sites are unblocked."
+    end = parse(p["phase_end"])
+    mins = fmt_minutes((end - now()).total_seconds())
+    if p["phase"] == "break":
+        what = "Long break" if p.get("long") else "Break"
+        free = "Sites are unblocked." if p.get("free_breaks") else "Stand up, look away, get water."
+        return f"{what}: {mins}", f"Round {p['round']} of {p['rounds']} done. {free} Back at {end:%I:%M %p}."
+    return f"Round {p['round']} of {p['rounds']}: focus", f"Focus for {mins}, until {end:%I:%M %p}."
+
+
+def pomo_announce(s, seen, fresh=True):
+    """Guard side: chime and pop up when a pomodoro goes from focus to break or back. Returns the new key."""
+    if not fresh:
+        return seen  # the service went quiet: say nothing until it answers again
+    key = pomo_key(s)
+    if seen != "?" and key != seen:
+        try:
+            notify(*pomo_message(s))
+        except Exception as e:  # noqa: BLE001
+            try:
+                with open(REQUESTS / "guard-errors.log", "a", encoding="utf-8") as f:
+                    f.write(f"{iso(now())} notify {e!r}\n")
+            except OSError:
+                pass
+    return key
+
+
+def notify(title, line):
+    """A chime and a small always-on-top note for a few seconds (its own process, so the guard never waits)."""
+    if FROZEN:
+        cmd = [sys.executable, "notify", title, line]
+    else:
+        script = HOME / "focus_lock.py" if (HOME / "focus_lock.py").exists() else Path(__file__)
+        cmd = [pythonw() if IS_WIN else sys.executable, str(script), "notify", title, line]
+    kw = {"creationflags": 0x00000008 | 0x00000200} if IS_WIN else {"start_new_session": True}
+    subprocess.Popen(cmd, close_fds=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
+
+
+def toast(title, line, seconds=15):
+    """The note itself: bottom right, on top of everything, closes on click or after `seconds`."""
+    try:
+        if IS_WIN:
+            import winsound
+            winsound.MessageBeep(0x40)  # MB_ICONASTERISK
+        elif IS_MAC:
+            subprocess.Popen(["afplay", "/System/Library/Sounds/Glass.aiff"])
+    except Exception:  # noqa: BLE001
+        pass
+    import tkinter as tk
+    root = tk.Tk()
+    root.overrideredirect(True)
+    root.attributes("-topmost", True)
+    root.configure(bg="#242424")
+    body = tk.Frame(root, bg="#111111", padx=18, pady=14)
+    body.pack(padx=1, pady=1)
+    tk.Label(body, text="FOCUS LOCK", font=("Segoe UI", 8, "bold"), bg="#111111", fg="#6b6b6b").pack(anchor="w")
+    tk.Label(body, text=title, font=("Segoe UI", 14, "bold"), bg="#111111", fg="#34d399").pack(anchor="w")
+    tk.Label(body, text=line, font=("Segoe UI", 10), bg="#111111", fg="#f1f3f7", wraplength=320,
+             justify="left").pack(anchor="w", pady=(4, 0))
+    root.update_idletasks()
+    w, h = root.winfo_reqwidth(), root.winfo_reqheight()
+    root.geometry(f"+{root.winfo_screenwidth() - w - 24}+{root.winfo_screenheight() - h - 72}")
+    for wdg in [root, body] + list(body.winfo_children()):
+        wdg.bind("<Button-1>", lambda e: root.destroy())
+    root.after(seconds * 1000, root.destroy)
+    root.mainloop()
 
 
 def start_guard():
@@ -1112,7 +1275,7 @@ def beat_quiet(name, seconds):
 
 def kick_guard(status, last_kick):
     """Service side: a mode is on but the guard went quiet (closed or killed): start it again."""
-    if not (status.get("mode") and IS_WIN):
+    if not ((status.get("mode") or status.get("pomodoro")) and IS_WIN):
         return last_kick
     if guard_quiet() and time.time() - last_kick > 30:
         run(["schtasks", "/Run", "/TN", GUARD_TASK])
@@ -1186,7 +1349,18 @@ def status_text(s, err):
     if err and not s:
         return err
     t = now()
-    if s["active"]:
+    p = s.get("pomodoro") if s["active"] else None
+    if p:
+        left = fmt_minutes((parse(p["phase_end"]) - t).total_seconds())
+        if p["phase"] == "break":
+            what = "LONG BREAK" if p.get("long") else "BREAK"
+            line = f"{what}: {left} left. Round {p['round'] + 1} of {p['rounds']} at {parse(p['phase_end']):%I:%M %p}"
+        else:
+            line = f"ROUND {p['round']} OF {p['rounds']}: {left} of focus left"
+        line += f"\nPomodoro ends {parse(s['until']):%I:%M %p}"
+        if s.get("stop_at"):
+            line += f"\nStopping in {fmt_minutes((parse(s['stop_at']) - t).total_seconds())}"
+    elif s["active"]:
         left = (parse(s["until"]) - t).total_seconds()
         line = f"FOCUS ON ({s['kind']}): {fmt_minutes(left)} left, until {parse(s['until']):%I:%M %p}"
         if s.get("stop_at"):
@@ -1266,7 +1440,7 @@ def ui():
 
     root = tk.Tk()
     root.title("Focus Lock")
-    root.geometry("540x920")
+    root.geometry("540x980")
     root.minsize(440, 640)
     root.configure(bg=bg)
 
@@ -1658,30 +1832,37 @@ def ui():
     quick = tk.Frame(time_card.body, bg=C["card"])
     quick.pack(fill="x", pady=(10, 0))
 
+    def picked_mode():
+        """(the mode picked or None, the confirm text about it); (False, '') if its app can't be found."""
+        m = next((x for x in modes_now["list"] if x["name"] == mode_var.get()), None)
+        if not m:
+            return None, ""
+        launch, _ = mode_target(m)
+        if not launch:
+            messagebox.showinfo("Focus Lock", f"{m['name']} has no app set on this computer. Use Add app... "
+                                              f"with the same name to pick it.")
+            return False, ""
+        if IS_WIN and not Path(launch).exists():
+            messagebox.showinfo("Focus Lock", f"{mode_app(m)} was not found at\n{launch}\n\n"
+                                              f"Use Add app... with the name {m['name']} to point at it.")
+            return False, ""
+        others = ", ".join(a for a in m.get("allow", []) if a.lower().endswith(".exe") == IS_WIN)
+        never = ", ".join((last["s"] or {}).get("never_block", NEVER_BLOCK_DEFAULT))
+        others = ", ".join(x for x in (others, never) if x)
+        return m, (f"\n\n{mode_app(m)} opens and stays in front. Any other app you switch to is "
+                   f"minimised and {mode_app(m)} comes back" + (f" (allowed too: {others})." if others else "."))
+
     def start_with(text):
         mins = parse_length(text)
         if not mins:
             messagebox.showinfo("Focus Lock", "Type minutes (45), hours (1h30) or an end time (3:30 pm).")
             return
         until = now() + dt.timedelta(minutes=mins)
-        m = next((x for x in modes_now["list"] if x["name"] == mode_var.get()), None)
         msg = f"Block sites until {until:%I:%M %p} ({fmt_minutes(mins * 60)})?"
-        if m:
-            launch, _ = mode_target(m)
-            if not launch:
-                messagebox.showinfo("Focus Lock", f"{m['name']} has no app set on this computer. Use Add app... "
-                                                  f"with the same name to pick it.")
-                return
-            if IS_WIN and not Path(launch).exists():
-                messagebox.showinfo("Focus Lock", f"{mode_app(m)} was not found at\n{launch}\n\n"
-                                                  f"Use Add app... with the name {m['name']} to point at it.")
-                return
-            others = ", ".join(a for a in m.get("allow", []) if a.lower().endswith(".exe") == IS_WIN)
-            never = ", ".join((last["s"] or {}).get("never_block", NEVER_BLOCK_DEFAULT))
-            others = ", ".join(x for x in (others, never) if x)
-            msg += (f"\n\n{mode_app(m)} opens and stays in front. Any other app you switch to is "
-                    f"minimised and {mode_app(m)} comes back" + (f" (allowed too: {others})." if others else "."))
-        if not messagebox.askyesno("Focus Lock", msg):
+        m, extra = picked_mode()
+        if m is False:
+            return
+        if not messagebox.askyesno("Focus Lock", msg + extra):
             return
         send("start", minutes=mins, mode=m["name"] if m else None)
         if m:
@@ -1695,6 +1876,124 @@ def ui():
 
     stop_btn = Btn(quick, "Stop early...", kind="danger", state="disabled")
     stop_btn.pack(side="right")
+
+    # ---- pomodoro: focus, break, repeat (Sahil, 2026-12-06)
+    pomo_card = Card(page, "Pomodoro", "focus, break, repeat")
+    pomo_card.pack(fill="x", pady=(12, 0))
+    pb = pomo_card.body
+    pomo_in = {}
+    pomo_free = tk.IntVar(value=0)
+    pomo_state = {"loaded": False, "active": None}
+
+    def pomo_field(parent, key, label, unit, first=False):
+        tk.Label(parent, text=label, font=small, bg=C["card"], fg=muted).pack(side="left", padx=(0 if first else 12, 6))
+        e = entry(parent, 4)
+        e.pack(side="left", ipady=3, ipadx=4)
+        e.bind("<KeyRelease>", lambda ev: pomo_sum())
+        pomo_in[key] = e
+        if unit:
+            tk.Label(parent, text=unit, font=small, bg=C["card"], fg=C["faint"]).pack(side="left", padx=(4, 0))
+
+    def pomo_fill(p):
+        for k, e in pomo_in.items():
+            st_ = e.cget("state")
+            e.configure(state="normal")
+            e.delete(0, "end")
+            e.insert(0, str(p.get(k, POMO_DEFAULT[k])))
+            e.configure(state=st_)
+        pomo_free.set(1 if p.get("free_breaks") else 0)
+        pomo_sum()
+
+    def pomo_read():
+        raw = {k: e.get().strip() for k, e in pomo_in.items()}
+        if any(not v.isdigit() or int(v) < 1 for v in raw.values()):
+            return None
+        return pomo_clean({**raw, "free_breaks": bool(pomo_free.get())},
+                          int((last["s"] or {}).get("max_focus_minutes") or 720))
+
+    pr1 = tk.Frame(pb, bg=C["card"])
+    pr1.pack(fill="x")
+    pomo_field(pr1, "work", "Focus", "min", first=True)
+    pomo_field(pr1, "short_break", "Break", "min")
+    pomo_field(pr1, "rounds", "Rounds", "")
+    pr2 = tk.Frame(pb, bg=C["card"])
+    pr2.pack(fill="x", pady=(8, 0))
+    pomo_field(pr2, "long_break", "Long break", "min", first=True)
+    pomo_field(pr2, "long_every", "after every", "rounds")
+    pr3 = tk.Frame(pb, bg=C["card"])
+    pr3.pack(fill="x", pady=(8, 0))
+    free_tick = Tick(pr3, pomo_free, command=lambda: pomo_sum())
+    free_tick.pack(side="left", padx=(0, 8))
+    free_lbl = tk.Label(pr3, text="Unblock sites on breaks", font=font, bg=C["card"], fg=fg)
+    free_lbl.pack(side="left")
+    free_lbl.bind("<Button-1>", lambda e: free_tick.click())
+    tk.Label(pr3, text="(the focus app always lets go on a break)", font=small, bg=C["card"],
+             fg=C["faint"]).pack(side="left", padx=(8, 0))
+    pr4 = tk.Frame(pb, bg=C["card"])
+    pr4.pack(fill="x", pady=(10, 0))
+    for label, vals in (("25 / 5", {"work": 25, "short_break": 5, "long_break": 15, "long_every": 4, "rounds": 4}),
+                        ("50 / 10", {"work": 50, "short_break": 10, "long_break": 30, "long_every": 3, "rounds": 3})):
+        Btn(pr4, label, size="sm", command=lambda v=vals: pomo_fill({**v, "free_breaks": bool(pomo_free.get())})
+            ).pack(side="left", padx=(0, 6))
+    pomo_btn = Btn(pr4, "Start Pomodoro", kind="primary", minwidth=130)
+    pomo_btn.pack(side="right")
+    pomo_note = tk.Label(pb, text="", font=small, bg=C["card"], fg=C["faint"], justify="left", wraplength=440)
+    pomo_note.pack(anchor="w", pady=(8, 0))
+
+    def pomo_sum():
+        p = pomo_read()
+        if not p:
+            pomo_note.configure(text="Type whole minutes in every box.", fg=C["warn"])
+            return
+        total = pomo_total(p)
+        longs = sum(1 for ph, mins, r in pomo_plan(p) if ph == "break" and r % p["long_every"] == 0)
+        txt = (f"{p['rounds']} x {p['work']} min focus, {p['short_break']} min breaks"
+               + (f", {longs} long break{'s' if longs > 1 else ''} of {p['long_break']} min" if longs else "")
+               + f". {fmt_minutes(total * 60)} in all, ends {now() + dt.timedelta(minutes=total):%I:%M %p}.")
+        pomo_note.configure(text=txt, fg=C["faint"])
+
+    def start_pomodoro():
+        p = pomo_read()
+        if not p:
+            messagebox.showinfo("Focus Lock", "Type whole minutes in every Pomodoro box.")
+            return
+        s = last["s"] or {}
+        if s.get("active"):
+            messagebox.showinfo("Focus Lock", "A Pomodoro can start once this focus session ends.")
+            return
+        total = pomo_total(p)
+        m, extra = picked_mode()
+        if m is False:
+            return
+        brk = ("Sites unblock on breaks and block again when the next round starts."
+               if p["free_breaks"] else "Sites stay blocked on breaks too.")
+        if m:
+            extra += f" On breaks {mode_app(m)} lets go; it comes back when the next round starts."
+        msg = (f"Start a Pomodoro: {p['rounds']} rounds of {p['work']} min with {p['short_break']} min breaks, "
+               f"until {now() + dt.timedelta(minutes=total):%I:%M %p} ({fmt_minutes(total * 60)})?\n\n{brk} "
+               f"A chime and a note pop up at each switch. Stopping early still takes the sentence.")
+        if not messagebox.askyesno("Focus Lock", msg + extra):
+            return
+        send("start", minutes=total, pomodoro=p, mode=m["name"] if m else None)
+        start_guard()  # it keeps the mode's app in front and rings at each switch
+        soon()
+
+    pomo_btn.configure(command=start_pomodoro)
+
+    def draw_pomo(s):
+        if not pomo_state["loaded"] and s.get("pomodoro_settings"):
+            pomo_state["loaded"] = True
+            pomo_fill(s["pomodoro_settings"])
+        active = bool(s.get("active"))
+        if active != pomo_state["active"]:
+            pomo_state["active"] = active
+            for e in pomo_in.values():
+                e.configure(state="disabled" if active else "normal")
+            free_tick.state = "disabled" if active else "normal"
+            free_tick._safe_draw()
+            pomo_btn.configure(state="disabled" if active else "normal")
+        if not active:
+            pomo_sum()  # keeps "ends at" current
 
     # ---- what to block: one tick box per thing
     block_card = Card(page, "Block during focus", "tick what you want", expand=True)
@@ -1866,7 +2165,8 @@ def ui():
                            text="Cancel stopping" if s.get("stop_at") else "Stop early...")
         start_btn.configure(text="Focus longer" if active else "Start focus")
         modes = s.get("modes") or []
-        cur = (s.get("mode") or {}).get("name")
+        cur = (s.get("mode") or {}).get("name") or s.get("session_mode")
+        draw_pomo(s)
         mkey = json.dumps([modes, active, cur], sort_keys=True)
         if mkey != modes_now["key"]:
             modes_now["list"], modes_now["key"] = modes, mkey
@@ -1876,7 +2176,7 @@ def ui():
         if nkey != never_now["key"]:
             never_now["key"] = nkey
             draw_never(never, active)
-        if cur and active and guard_quiet():
+        if (cur or s.get("pomodoro")) and active and guard_quiet():
             start_guard()  # it was closed; a second copy would exit at once anyway
         groups = s.get("groups") or groups_from_lists(s.get("sites", []), s.get("apps", []))
         presets = s.get("presets") or {}
@@ -2423,6 +2723,55 @@ def selftest():
     assert app_label("C:\\Program Files\\Blackmagic Design\\DaVinci Resolve\\Resolve.exe") == "Resolve"
     assert app_label("/Applications/DaVinci Resolve.app") == "DaVinci Resolve"
     assert "<GroupId>S-1-5-32-545</GroupId>" in GUARD_XML and "<LogonTrigger>" in GUARD_XML
+    # pomodoro: 25/5 x4 with a 15 min long break after round 4 never happens (no break after the last round)
+    REQUESTS.mkdir(exist_ok=True)
+    pst, pt = {}, dt.datetime(2026, 12, 12, 9, 0)  # a Saturday, nothing scheduled
+    p = pomo_clean({"work": 25, "short_break": 5, "long_break": 15, "long_every": 2, "rounds": 4})
+    assert [x[:2] for x in pomo_plan(p)] == [("focus", 25), ("break", 5), ("focus", 25), ("break", 15),
+                                             ("focus", 25), ("break", 5), ("focus", 25)], pomo_plan(p)
+    assert pomo_total(p) == 125
+    assert pomo_clean({"work": 180, "short_break": 60, "rounds": 24}, 720)["rounds"] == 3, "fits max_focus_minutes"
+    assert pomo_clean({"work": "x", "rounds": 0})["work"] == 25 and pomo_clean({"rounds": 0})["rounds"] == 1
+    (REQUESTS / "p1.json").write_text(json.dumps({"action": "start", "pomodoro": p, "mode": "Editing"}))
+    s = tick(cfg, pst, pt, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert s["active"] and s["pomodoro"]["phase"] == "focus" and s["pomodoro"]["round"] == 1, s["pomodoro"]
+    assert s["mode"] and s["mode"]["name"] == "Editing" and "pomodoro 4x25/5" in s["kind"], s["kind"]
+    assert "0.0.0.0 www.youtube.com" in hosts.read_text() and cfg["pomodoro"]["long_every"] == 2
+    assert "ROUND 1 OF 4" in status_text(s, None) and "Pomodoro ends" in status_text(s, None)
+    s = tick(cfg, pst, pt + dt.timedelta(minutes=27), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert s["active"] and s["pomodoro"]["phase"] == "break" and not s["pomodoro"]["long"], s["pomodoro"]
+    assert s["mode"] is None and s["session_mode"] == "Editing", "the guard lets go on a break"
+    assert "0.0.0.0 www.youtube.com" in hosts.read_text(), "sites stay blocked on breaks unless free_breaks"
+    s = tick(cfg, pst, pt + dt.timedelta(minutes=57), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert s["pomodoro"]["phase"] == "break" and s["pomodoro"]["long"] and s["pomodoro"]["round"] == 2, s["pomodoro"]
+    assert pomo_message(s)[0].startswith("Long break")
+    s = tick(cfg, pst, pt + dt.timedelta(minutes=71), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert s["pomodoro"]["phase"] == "focus" and s["pomodoro"]["round"] == 3 and s["mode"]["name"] == "Editing"
+    (REQUESTS / "p2.json").write_text(json.dumps({"action": "start", "pomodoro": p}))
+    s = tick(cfg, pst, pt + dt.timedelta(minutes=72), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert "once this focus session ends" in (s["note"] or "") and s["pomodoro"]["round"] == 3
+    s = tick(cfg, pst, pt + dt.timedelta(minutes=125), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert not s["active"] and not pst.get("pomo") and not pst.get("mode") and s["pomodoro"] is None
+    assert MARK_BEGIN not in hosts.read_text()
+    assert "pomodoro 4x25/5: Editing" in LOG.read_text(), LOG.read_text()
+    # free breaks: sites lift on the break and come back for the next round
+    (REQUESTS / "p3.json").write_text(json.dumps({"action": "start", "pomodoro": {**p, "free_breaks": True}}))
+    pt2 = pt + dt.timedelta(hours=3)
+    s = tick(cfg, pst, pt2, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert s["active"] and "0.0.0.0 www.youtube.com" in hosts.read_text() and s["mode"] is None
+    s = tick(cfg, pst, pt2 + dt.timedelta(minutes=26), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert s["active"] and s["pomodoro"]["phase"] == "break" and MARK_BEGIN not in hosts.read_text()
+    assert pomo_key(s) and pomo_announce(s, pomo_key(s)) == pomo_key(s), "same phase: no note"
+    s = tick(cfg, pst, pt2 + dt.timedelta(minutes=31), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert s["pomodoro"]["round"] == 2 and "0.0.0.0 www.youtube.com" in hosts.read_text()
+    # "Focus longer" during a pomodoro: the rounds run, then plain focus to the new end
+    (REQUESTS / "p4.json").write_text(json.dumps({"action": "start", "minutes": 300}))
+    s = tick(cfg, pst, pt2 + dt.timedelta(minutes=32), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    s = tick(cfg, pst, pt2 + dt.timedelta(minutes=200), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert s["active"] and s["pomodoro"] is None and pomo_message(s)[0] == "Pomodoro done"
+    s = tick(cfg, pst, pt2 + dt.timedelta(minutes=400), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert not s["active"] and MARK_BEGIN not in hosts.read_text()
+    cfg["pomodoro"] = pomo_clean(None)
     # old flat config converts to groups
     g = groups_from_lists(["youtube.com", "youtu.be", "example.org"], ["steam.exe", "foo.exe"])
     assert [x["name"] for x in g] == ["YouTube", "Steam", "example.org", "foo.exe"], g
@@ -2467,6 +2816,22 @@ def main():
             ui()
         elif cmd == "guard":
             guard()
+        elif cmd == "notify":
+            toast(*(args[1:3] + ["", ""])[:2])
+        elif cmd == "pomodoro":
+            rest, mode = args[1:], None
+            if "--mode" in rest:
+                i = rest.index("--mode")
+                mode, rest = " ".join(rest[i + 1:]), rest[:i]
+            p = dict(read_json(STATUS, {}).get("pomodoro_settings") or POMO_DEFAULT)
+            nums = [int(x) for x in " ".join(rest).replace("/", " ").replace("x", " ").split() if x.isdigit()]
+            for k, v in zip(("work", "short_break", "rounds", "long_break", "long_every"), nums):
+                p[k] = v
+            send("start", minutes=pomo_total(pomo_clean(p)), pomodoro=p, mode=mode)
+            start_guard()
+            prev = read_json(STATUS, {}).get("updated")
+            wait_for_update(prev)
+            print(status_text(*read_status()))
         elif cmd == "start":
             rest, mode = args[1:], None
             if "--mode" in rest:
