@@ -97,3 +97,56 @@ jobs:
         run: |
           gh release create $env:GITHUB_REF_NAME dist/FocusLockSetup.exe --title "Focus Lock $env:GITHUB_REF_NAME" `
             --notes "Download **FocusLockSetup.exe** and run it. It installs everything (no Python needed). Updating: run the newer FocusLockSetup.exe; your sites, sets and modes are kept."
+
+  # An old copy (pretend version 0.0.1) finds the newest GitHub release, downloads it, installs it silently
+  # and restarts on it: the same path every installed copy takes when a new tag is released.
+  auto-update:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build an old copy (0.0.1)
+        timeout-minutes: 15
+        run: |
+          (Get-Content focus_lock.py -Raw) -replace '__version__ = "[^"]*"', '__version__ = "0.0.1"' | Set-Content focus_lock.py -NoNewline -Encoding utf8
+          python -m pip install --quiet pyinstaller==6.11.1 pillow==11.0.0
+          python packaging/make_icon.py
+          pyinstaller --noconfirm --clean --windowed --onedir --name FocusLock `
+            --icon packaging/focuslock.ico --add-data "config.example.json;." focus_lock.py
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc /Qp "/DAppVersion=0.0.1" packaging\FocusLock.iss
+          if ($LASTEXITCODE) { throw "ISCC failed" }
+
+      - name: Install it, ask for an update, check it restarted on the newest release
+        timeout-minutes: 12
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          function WaitFor([scriptblock]$ok, [int]$secs, [string]$what) {
+            for ($i = 0; $i -lt $secs; $i++) { if (& $ok) { Write-Host "ok: $what"; return }; Start-Sleep 1 }
+            throw "timed out: $what"
+          }
+          $latest = (gh release view --repo $env:GITHUB_REPOSITORY --json tagName -q .tagName).TrimStart('v')
+          Write-Host "newest release: $latest"
+          $exe = "$env:ProgramFiles\Focus Lock\FocusLock.exe"
+          $data = "$env:ProgramData\FocusLock"
+          Start-Process dist\FocusLockSetup.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
+          WaitFor { Test-Path "$data\status.json" } 60 "old copy running"
+          WaitFor { (Get-Content "$data\status.json" -Raw | ConvertFrom-Json).update.version -eq '0.0.1' } 30 "service reports 0.0.1"
+          Start-Process $exe 'update' -Wait
+          WaitFor { (Get-Content "$data\installed.json" -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).version -eq $latest } 300 "installed $latest"
+          # (releases before the updater don't report their version in status.json: a fresh status is enough)
+          WaitFor { (Get-Item "$data\status.json").LastWriteTime -gt (Get-Item "$data\installed.json").LastWriteTime } 90 "service restarted on $latest"
+          Get-Content "$data\status.json"
+          Get-Content "$data\update\setup.log" -Tail 10 -ErrorAction SilentlyContinue
+          if (Test-Path "$data\errors.log") { Get-Content "$data\errors.log"; throw "errors.log written" }
+          $global:LASTEXITCODE = 0

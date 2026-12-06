@@ -18,6 +18,7 @@ Stopping early takes a typed sentence and a wait (stop_wait_minutes).
   python focus_lock.py guard        the per-user part that keeps a mode's app in front
   python focus_lock.py stop         ask to stop (unlocks after the wait)
   python focus_lock.py status       print status
+  FocusLock.exe update              install the newest release now (the service also does it by itself)
   python focus_lock.py selftest     run the blocking logic on a scratch hosts file
   python focus_lock.py daemon       the service loop (the scheduled task runs this)
 
@@ -42,6 +43,11 @@ FROZEN = bool(getattr(sys, "frozen", False))
 HERE = Path(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent)
 __version__ = "1.0.0"
 RELEASES_URL = "https://github.com/MegaIndian/focus-lock/releases/latest"
+RELEASES_API = "https://api.github.com/repos/MegaIndian/focus-lock/releases/latest"
+DOWNLOAD_PREFIX = "https://github.com/MegaIndian/focus-lock/releases/download/"
+SETUP_NAME = "FocusLockSetup.exe"
+UPDATE_TASK = "Focus Lock Update"
+UPDATE_EVERY = 6 * 3600  # the service looks for a new release this often (and 2 minutes after it starts)
 TASK_NAME = "Focus Lock"
 MAC_LABEL = "com.focuslock.daemon"
 MARK_BEGIN = "# >>> Focus Lock (managed, do not edit) >>>"
@@ -71,6 +77,7 @@ def hosts_path():
 
 HOME = home_dir()
 CONFIG = HOME / "config.json"
+UPDATE_DIR = HOME / "update"
 
 
 def src_config(folder=None):
@@ -107,19 +114,153 @@ def update_check(source=None):
     return ("same" if same else "new"), src
 
 
+def ver_tuple(v):
+    return tuple(int(x) for x in str(v).lstrip("vV").split(".") if x.isdigit())
+
+
+def latest_release(timeout=15):
+    """(version, setup asset or None) of the newest GitHub release."""
+    import urllib.request
+    req = urllib.request.Request(RELEASES_API, headers={"Accept": "application/vnd.github+json",
+                                                        "User-Agent": "FocusLock"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        rel = json.loads(r.read().decode("utf-8"))
+    asset = next((a for a in rel.get("assets", []) if a.get("name") == SETUP_NAME), None)
+    return rel.get("tag_name", "").lstrip("vV"), asset
+
+
 def release_check():
     """Packaged app: ('new' | 'same' | 'offline', None) against the newest GitHub release tag."""
-    import urllib.request
     try:
-        req = urllib.request.Request("https://api.github.com/repos/MegaIndian/focus-lock/releases/latest",
-                                     headers={"Accept": "application/vnd.github+json", "User-Agent": "FocusLock"})
-        with urllib.request.urlopen(req, timeout=8) as r:
-            tag = json.loads(r.read().decode("utf-8")).get("tag_name", "")
-        def ver(v):
-            return tuple(int(x) for x in v.lstrip("vV").split(".") if x.isdigit())
-        return ("new" if ver(tag) > ver(__version__) else "same"), None
-    except Exception:  # noqa: BLE001  (offline, or the repo is private: can't tell)
+        latest, _ = latest_release(timeout=8)
+        return ("new" if ver_tuple(latest) > ver_tuple(__version__) else "same"), None
+    except Exception:  # noqa: BLE001  (offline)
         return "offline", None
+
+
+# ---------------------------------------------------------------- auto-update (packaged app, Windows)
+# The SYSTEM service downloads the newest FocusLockSetup.exe from this repo's GitHub releases, checks its size
+# and SHA-256 against the release, and runs it silently from its own one-shot task (the installer stops the
+# service and the window, so it can't be their child). The new service then restarts the guard and, if the
+# window was open, the guard reopens it. Sites stay blocked throughout (hosts file); a session carries on.
+
+def download_setup(asset):
+    import hashlib
+    import urllib.request
+    url = asset.get("browser_download_url", "")
+    if not url.startswith(DOWNLOAD_PREFIX):
+        raise ValueError(f"unexpected download address {url}")
+    UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+    dest, part = UPDATE_DIR / SETUP_NAME, UPDATE_DIR / (SETUP_NAME + ".part")
+    h, n = hashlib.sha256(), 0
+    req = urllib.request.Request(url, headers={"User-Agent": "FocusLock"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as f:
+        while True:
+            chunk = r.read(1 << 16)
+            if not chunk:
+                break
+            h.update(chunk)
+            n += len(chunk)
+            f.write(chunk)
+    want = (asset.get("digest") or "").lower()
+    if n != asset.get("size") or (want.startswith("sha256:") and want[7:] != h.hexdigest()) \
+            or part.read_bytes()[:2] != b"MZ":
+        part.unlink()
+        raise ValueError("the download didn't match the release (size or checksum)")
+    os.replace(part, dest)
+    return dest
+
+
+def run_setup(dest, version, reopen_ui):
+    """Start the installer from a one-shot SYSTEM task, outside the service's own task."""
+    write_json(UPDATE_DIR / "pending.json", {"version": version, "from": __version__,
+                                            "reopen_ui": reopen_ui, "at": iso(now())})
+    xml = UPDATE_XML.format(cmd=xml_escape(str(dest)),
+                            args=xml_escape(f'/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="{UPDATE_DIR / "setup.log"}"'),
+                            wd=xml_escape(str(UPDATE_DIR)))
+    xf = UPDATE_DIR / "update-task.xml"
+    xf.write_text(xml, encoding="utf-16")
+    r = run(["schtasks", "/Create", "/TN", UPDATE_TASK, "/XML", str(xf), "/F"])
+    if r.returncode or run(["schtasks", "/Run", "/TN", UPDATE_TASK]).returncode:
+        (UPDATE_DIR / "pending.json").unlink()
+        raise RuntimeError("could not start the installer: " + (r.stderr or r.stdout or "").strip())
+
+
+def finish_update(upd):
+    """Service start: an update just ran (or a pending one is stuck). Tidy up, restart the guard, reopen the window."""
+    pf = UPDATE_DIR / "pending.json"
+    p = read_json(pf, None)
+    if not p:
+        return
+    done = ver_tuple(__version__) >= ver_tuple(p.get("version"))
+    age = (now() - parse(p["at"])).total_seconds() if p.get("at") else 1e9
+    if not done and age < 600:
+        return  # the installer is still on its way (it stops this service soon)
+    try:
+        pf.unlink()
+    except OSError:
+        pass
+    run(["schtasks", "/Delete", "/TN", UPDATE_TASK, "/F"])
+    for f in (SETUP_NAME, "update-task.xml"):
+        try:
+            (UPDATE_DIR / f).unlink()
+        except OSError:
+            pass
+    if done:
+        upd.update(state=None, error=None, latest=__version__)
+        if p.get("reopen_ui"):
+            try:
+                (REQUESTS / REOPEN_FLAG).write_text(iso(now()), encoding="utf-8")
+            except OSError:
+                pass
+        run(["schtasks", "/Run", "/TN", GUARD_TASK])  # the installer stopped it; it reopens the window too
+    else:
+        tail = ""
+        try:
+            tail = (UPDATE_DIR / "setup.log").read_text(encoding="utf-8", errors="replace").strip().splitlines()[-1]
+        except (OSError, IndexError):
+            pass
+        upd.update(state="failed", error=f"The installer for {p.get('version')} didn't finish. {tail}".strip())
+        note_error("update: " + upd["error"])
+
+
+def auto_update(upd, status, forced):
+    """Service loop, every pass: start a check or an install in the background when it's time."""
+    if not (FROZEN and IS_WIN) or "-" in __version__ or upd.get("thread") and upd["thread"].is_alive():
+        return  # (a dev build from CI never replaces itself)
+    if upd.get("state") == "installing":
+        finish_update(upd)  # still here 10 minutes later: the installer failed
+        return
+    newer = upd.get("latest") and ver_tuple(upd["latest"]) > ver_tuple(__version__)
+    due = time.time() - upd.get("checked", 0) > UPDATE_EVERY
+    install_now = newer and (forced or not status.get("active")) and upd.get("state") != "failed"
+    if not (forced or due or install_now):
+        return
+
+    def work():
+        try:
+            if forced or due or not upd.get("asset"):
+                upd["state"] = "checking" if forced else upd.get("state")
+                upd["latest"], upd["asset"] = latest_release()
+                upd["checked"] = time.time()
+                upd["state"] = None
+            if not (upd["asset"] and ver_tuple(upd["latest"]) > ver_tuple(__version__)):
+                return
+            if status.get("active") and not forced:
+                return  # never in the middle of a session unless he clicked Update
+            upd["state"] = "downloading"
+            dest = download_setup(upd["asset"])
+            ui_open = not beat_quiet(UI_BEAT, 15)
+            upd["state"] = "installing"
+            run_setup(dest, upd["latest"], ui_open)
+            upd["error"] = None
+        except Exception as e:  # noqa: BLE001  (offline: try again next time)
+            upd["state"] = "failed" if forced or upd.get("state") in ("downloading", "installing") else None
+            upd["error"] = str(e) or repr(e)
+            upd["checked"] = time.time()
+    import threading
+    upd["thread"] = threading.Thread(target=work, daemon=True)
+    upd["thread"].start()
 
 STATE = HOME / "state.json"
 STATUS = HOME / "status.json"
@@ -369,7 +510,9 @@ def handle_requests(cfg, st, t):
         except OSError:
             pass
         act = req.get("action")
-        if act == "start":
+        if act == "update_now":
+            st["update_now"] = True
+        elif act == "start":
             mins = max(1, min(int(req.get("minutes", 25)), int(cfg["max_focus_minutes"])))
             until = t + dt.timedelta(minutes=mins)
             cur = parse(st.get("manual_until"))
@@ -703,6 +846,8 @@ def tick(cfg, st, t, hosts_file=None, do_policy=True, do_apps=True, cfg_path=Non
 # ---------------------------------------------------------------- focus modes: keep one app in front
 
 GUARD_TASK = "Focus Lock Guard"
+UI_BEAT = "ui.beat"  # the window is open
+REOPEN_FLAG = "reopen-ui.flag"  # after an update: the guard reopens the window
 GUARD_BEAT = "guard.beat"  # in REQUESTS (users may write there); not .json so the service ignores it
 # Never pushed back: Windows' own screens, Start/search, Task Manager (to end a frozen app), Focus Lock itself.
 ALWAYS_OK = {"shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe",
@@ -897,6 +1042,15 @@ def guard():
             except OSError:
                 pass
             last_beat = time.time()
+        flag = REQUESTS / REOPEN_FLAG
+        if flag.exists():  # an update just installed and the window was open: bring it back
+            try:
+                flag.unlink()
+                if FROZEN:
+                    subprocess.Popen([sys.executable, "ui"], close_fds=True,
+                                     creationflags=0x00000008 | 0x00000200 if IS_WIN else 0)
+            except OSError:
+                pass
         s = read_json(STATUS, {})
         fresh = s.get("updated") and (now() - parse(s["updated"])).total_seconds() < 60
         mode = s.get("mode") if fresh and s.get("active") else None
@@ -945,7 +1099,11 @@ def start_guard():
 
 
 def guard_quiet(seconds=20):
-    beat = REQUESTS / GUARD_BEAT
+    return beat_quiet(GUARD_BEAT, seconds)
+
+
+def beat_quiet(name, seconds):
+    beat = REQUESTS / name
     try:
         return time.time() - beat.stat().st_mtime > seconds
     except OSError:
@@ -969,12 +1127,21 @@ def daemon():
         os.chmod(REQUESTS, 0o1777)
     last_kick = 0.0
     woken = False
+    upd = {"checked": time.time() - UPDATE_EVERY + 120}  # first look 2 minutes after start
+    if FROZEN and IS_WIN:
+        try:
+            finish_update(upd)
+        except Exception as e:  # noqa: BLE001
+            note_error(f"finish update: {e!r}")
     while True:
         try:
             cfg = load_config()
             st = read_json(STATE, {})
             # a click from the window: answer it at once; the app sweep (tasklist, slowest part) waits for the full pass
             status = tick(cfg, st, now(), do_apps=not woken)
+            auto_update(upd, status, bool(st.pop("update_now", False)))
+            status["update"] = {"version": __version__, "latest": upd.get("latest"),
+                                "state": upd.get("state"), "error": upd.get("error")}
             write_json(STATE, st)
             write_json(STATUS, status)
             last_kick = kick_guard(status, last_kick)
@@ -1731,7 +1898,26 @@ def ui():
         root.after(50, check, tries)
 
     # ---- Update button: pull the newer focus_lock.py (and config) from the folder it was installed from
+    def svc_update():
+        """The service's update info (packaged app), or None from an older service."""
+        return read_json(STATUS, {}).get("update") if FROZEN else None
+
     def show_update():
+        su = svc_update()
+        if su is not None:
+            newer = su.get("latest") and ver_tuple(su["latest"]) > ver_tuple(__version__)
+            if su.get("state") in ("checking", "downloading", "installing") or upd["busy"]:
+                text = {"checking": "Checking...", "downloading": "Downloading..."}.get(su.get("state"), "Updating...")
+                update_btn.configure(text=text, kind="ghost", state="disabled")
+            elif su.get("state") == "failed":
+                update_btn.configure(text="Retry update", kind="primary", state="normal")
+            elif newer:
+                update_btn.configure(text="Update available", kind="primary", state="normal")
+            elif su.get("latest"):
+                update_btn.configure(text="Latest version", kind="ghost", state="disabled")
+            else:
+                update_btn.configure(text="Update", kind="ghost", state="normal")
+            return
         st = upd["state"]
         if upd["busy"]:
             update_btn.configure(text="Updating...", kind="ghost", state="disabled")
@@ -1744,6 +1930,8 @@ def ui():
 
     def check_update_bg():
         """Look at the source folder off the main thread (a sleeping share can take seconds to answer)."""
+        if svc_update() is not None:
+            return  # the service checks GitHub itself and installs on its own
         if upd["checking"]:
             return
         upd["checking"] = True
@@ -1758,6 +1946,16 @@ def ui():
         threading.Thread(target=work, daemon=True).start()
 
     def do_update():
+        su = svc_update()
+        if su is not None:  # the service downloads and installs it; this window closes and reopens on the new one
+            if su.get("state") == "failed" and su.get("error"):
+                if not messagebox.askyesno("Focus Lock", f"The last update didn't work:\n{su['error']}\n\nTry again?"):
+                    return
+            send("update_now")
+            upd["busy"] = True
+            show_update()
+            root.after(20000, lambda: (upd.update(busy=False), show_update()))  # the service's state takes over
+            return
         if FROZEN:
             if upd["state"] == "same":
                 return
@@ -1828,6 +2026,10 @@ def ui():
     ticks = {"n": 0}
 
     def loop():
+        try:  # lets the service know to reopen this window after an update
+            (REQUESTS / UI_BEAT).write_text(iso(now()), encoding="utf-8")
+        except OSError:
+            pass
         refresh()
         if ticks["n"] % 20 == 0:  # look for a newer version at open and every minute
             check_update_bg()
@@ -1929,6 +2131,15 @@ GUARD_XML = TASK_XML.replace(
     "<GroupId>S-1-5-32-545</GroupId><RunLevel>LeastPrivilege</RunLevel>").replace(
     "Blocks distracting sites and apps during focus time.",
     "Keeps the focus mode's app in front during a Focus Lock session.")
+
+
+# The one-shot installer run (SYSTEM, no trigger: the service starts it).
+UPDATE_XML = TASK_XML.replace(
+    "<Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>", "").replace(
+    "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", "<ExecutionTimeLimit>PT30M</ExecutionTimeLimit>").replace(
+    "<RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>", "").replace(
+    "Blocks distracting sites and apps during focus time. Remove from Settings, Apps (or: focus_lock.py uninstall)",
+    "Installs a Focus Lock update (the service starts it; removed afterwards).")
 
 
 def xml_escape(s):
@@ -2034,6 +2245,7 @@ def uninstall():
         run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"])
         run(["schtasks", "/End", "/TN", GUARD_TASK])
         run(["schtasks", "/Delete", "/TN", GUARD_TASK, "/F"])
+        run(["schtasks", "/Delete", "/TN", UPDATE_TASK, "/F"])
         lnk = Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "Desktop" / "Focus Lock.lnk"
         lnk.unlink(missing_ok=True)
     elif IS_MAC:
@@ -2051,6 +2263,7 @@ def uninstall():
     for p in [STATE, STATUS, HOME / "task.xml", HOME / "guard-task.xml", HOME / "focus_lock.py"]:
         Path(p).unlink(missing_ok=True)
     shutil.rmtree(REQUESTS, ignore_errors=True)
+    shutil.rmtree(UPDATE_DIR, ignore_errors=True)
     print(f"Removed. Sites unblocked. Session log kept at {LOG}.")
 
 
@@ -2275,6 +2488,9 @@ def main():
             print(status_text(*read_status()))
         elif cmd == "status":
             print(status_text(*read_status()))
+        elif cmd == "update":
+            send("update_now")
+            print("Asked the service to update now (packaged app). It installs and restarts by itself.")
         elif cmd == "selftest":
             selftest()
         else:
