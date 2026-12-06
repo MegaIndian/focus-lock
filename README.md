@@ -28,6 +28,8 @@ Windows:
 2. Copy `config.example.json` to `config.json` and edit it if you like (sites, sets, modes, stop sentence). Without a `config.json` the example is used.
 3. Double-click **Install Focus Lock.bat** and approve the admin prompt. A **Focus Lock** shortcut appears on the desktop.
 
+**Updating.** The window's **Update** button (top right) checks the folder Focus Lock was installed from every minute and turns blue (*Update available*) when `focus_lock.py` or `config.json` there has changed. Click it, approve the one Windows permission box, and the window reopens on the new version; a running focus session keeps going. The first install records the folder in `installed.json`; an older install asks you to pick the folder once.
+
 Re-run the installer after editing `config.json`; what you added or ticked in the window is kept. **Remove Focus Lock.bat** removes the tasks, shortcut, hosts lines and browser policy (the session log is kept).
 
 macOS: `sudo python3 focus_lock.py install` installs a LaunchDaemon (hosts file only, no browser policy).

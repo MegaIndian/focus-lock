@@ -10,6 +10,7 @@ Focus blocks come from the weekly schedule in config.json or from "Focus now".
 Stopping early takes a typed sentence and a wait (stop_wait_minutes).
 
   python focus_lock.py install      copy to this computer and start the service (asks for admin)
+                                    (the window's Update button reruns this from the same folder)
   python focus_lock.py uninstall    remove everything and unblock (asks for admin)
   python focus_lock.py ui           the small window: status, Focus now, Stop early
   python focus_lock.py start 50     focus for 50 minutes
@@ -68,10 +69,38 @@ HOME = home_dir()
 CONFIG = HOME / "config.json"
 
 
-def src_config():
-    """The config next to this script: your config.json, else the shipped config.example.json."""
-    mine = HERE / "config.json"
-    return mine if mine.exists() else HERE / "config.example.json"
+def src_config(folder=None):
+    """The config next to this script (or in `folder`): your config.json, else the shipped config.example.json."""
+    folder = Path(folder) if folder else HERE
+    mine = folder / "config.json"
+    return mine if mine.exists() else folder / "config.example.json"
+
+
+# ---------------------------------------------------------------- updates: the window's Update button
+
+def installed_info_path():
+    return HOME / "installed.json"  # written by install: where it came from and what was copied
+
+
+def file_sha(path):
+    import hashlib
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def update_check(source=None):
+    """('new' | 'same' | 'nosource' | 'offline', source folder). Reads the folder Focus Lock was installed from."""
+    info = read_json(installed_info_path(), {})
+    src = Path(source) if source else (Path(info["source"]) if info.get("source") else None)
+    if not src:
+        return "nosource", None
+    try:
+        new = file_sha(src / "focus_lock.py")
+        cfg = src_config(src)
+        new_cfg = file_sha(cfg) if cfg.exists() else None
+    except OSError:
+        return "offline", src
+    same = new == info.get("sha") and new_cfg == info.get("cfg_sha")
+    return ("same" if same else "new"), src
 
 STATE = HOME / "state.json"
 STATUS = HOME / "status.json"
@@ -1283,6 +1312,9 @@ def ui():
     big.pack(anchor="w")
     note = tk.Label(stext, text="", font=small, bg=C["card"], fg=C["warn"], wraplength=420, justify="left")
     note.pack(anchor="w")
+    upd = {"state": None, "src": None, "busy": False, "checking": False}
+    update_btn = Btn(srow0, "Update", kind="ghost", size="sm")
+    update_btn.pack(side="right", anchor="n")
 
     def rewrap(e):
         w = max(200, e.width - 80)
@@ -1600,8 +1632,97 @@ def ui():
                 root.after(50, check, left - 1)
         root.after(50, check, tries)
 
+    # ---- Update button: pull the newer focus_lock.py (and config) from the folder it was installed from
+    def show_update():
+        st = upd["state"]
+        if upd["busy"]:
+            update_btn.configure(text="Updating...", kind="ghost", state="disabled")
+        elif st == "new":
+            update_btn.configure(text="Update available", kind="primary", state="normal")
+        else:
+            update_btn.configure(text="Update", kind="ghost", state="normal")
+
+    def check_update_bg():
+        """Look at the source folder off the main thread (a sleeping share can take seconds to answer)."""
+        if upd["checking"]:
+            return
+        upd["checking"] = True
+
+        def work():
+            try:
+                upd["state"], upd["src"] = update_check()
+            except Exception:  # noqa: BLE001
+                upd["state"] = "offline"
+            upd["checking"] = False
+        import threading
+        threading.Thread(target=work, daemon=True).start()
+
+    def do_update():
+        if upd["busy"]:
+            return
+        state, src = update_check()
+        if state == "nosource":
+            from tkinter import filedialog
+            messagebox.showinfo("Focus Lock", "Pick the Focus Lock folder to update from once "
+                                              "(the one with focus_lock.py). It is remembered after this.")
+            picked = filedialog.askdirectory(parent=root, title="Focus Lock folder")
+            if not picked:
+                return
+            if not (Path(picked) / "focus_lock.py").exists():
+                messagebox.showinfo("Focus Lock", "That folder has no focus_lock.py.")
+                return
+            state, src = "new", Path(picked)
+        if state == "offline":
+            messagebox.showinfo("Focus Lock", f"Can't reach the update folder:\n{src}\n\n"
+                                              "Check the server share is connected, then try again.")
+            return
+        if state == "same":
+            if not messagebox.askyesno("Focus Lock", "You already have the newest version.\n\nReinstall anyway?"):
+                return
+        elif not messagebox.askyesno(
+                "Focus Lock", f"Install the new version from\n{src}?\n\nWindows asks for permission once. "
+                              "A running focus session keeps going, and this window reopens on the new version."):
+            return
+        if not IS_WIN:
+            messagebox.showinfo("Focus Lock", f"On a Mac run:\nsudo python3 '{src / 'focus_lock.py'}' install")
+            return
+        before = read_json(installed_info_path(), {}).get("at")
+        try:
+            ok = relaunch_elevated(["install"], source=src, pause="--pause-on-error", quiet=True)
+        except OSError as e:
+            messagebox.showinfo("Focus Lock", f"Could not copy the new version: {e}")
+            return
+        if not ok:
+            messagebox.showinfo("Focus Lock", "Update cancelled (the Windows permission box was declined).")
+            return
+        upd["busy"] = True
+        show_update()
+
+        def wait(left):
+            if read_json(installed_info_path(), {}).get("at") != before:
+                script = HOME / "focus_lock.py"
+                subprocess.Popen([pythonw(), str(script), "ui"], cwd=str(HOME),
+                                 creationflags=0x00000008 | 0x00000200, close_fds=True)
+                root.destroy()  # the new window takes over
+                return
+            if left <= 0:
+                upd["busy"] = False
+                show_update()
+                messagebox.showinfo("Focus Lock", "The update didn't finish. If a black window is open, "
+                                                  "it shows why.")
+                return
+            root.after(500, wait, left - 1)
+        root.after(500, wait, 240)  # up to 2 minutes for the permission click and install
+
+    update_btn.configure(command=do_update)
+    ticks = {"n": 0}
+
     def loop():
         refresh()
+        if ticks["n"] % 20 == 0:  # look for a newer version at open and every minute
+            check_update_bg()
+        ticks["n"] += 1
+        show_update()
         root.after(3000, loop)
 
     loop()
@@ -1620,19 +1741,31 @@ def is_admin():
     return os.geteuid() == 0
 
 
-def relaunch_elevated(args):
-    """Windows: copy this folder somewhere local (an elevated process may not see the share) and rerun as admin."""
+def relaunch_elevated(args, source=None, pause="--pause", quiet=False):
+    """Windows: copy the source folder's files somewhere local (an elevated process may not see the share)
+    and rerun as admin. Returns False if the permission box was declined."""
     import ctypes
+    src = Path(source) if source else HERE
     tmp = Path(tempfile.gettempdir()) / "FocusLock-setup"
+    if tmp.exists():
+        shutil.rmtree(tmp, ignore_errors=True)  # no config left over from an older copy
     tmp.mkdir(exist_ok=True)
-    shutil.copy2(__file__, tmp / "focus_lock.py")
-    if src_config().exists():
-        shutil.copy2(src_config(), tmp / src_config().name)
-    params = f'"{tmp / "focus_lock.py"}" ' + " ".join(args) + " --pause"
-    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, str(tmp), 1)
+    shutil.copy2(src / "focus_lock.py", tmp / "focus_lock.py")
+    cfg = src_config(src)
+    if cfg.exists():
+        shutil.copy2(cfg, tmp / cfg.name)
+    params = f'"{tmp / "focus_lock.py"}" ' + " ".join(args) + f' --source "{src}" {pause}'
+    exe = sys.executable
+    if Path(exe).name.lower() == "pythonw.exe":  # the window runs under pythonw; the installer wants a console
+        exe = str(Path(exe).with_name("python.exe"))
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, str(tmp), 1)
     if rc <= 32:
+        if quiet:
+            return False
         sys.exit("Windows did not give admin rights (the permission box was declined).")
-    print("A permission window opened; the install finishes in that window.")
+    if not quiet:
+        print("A permission window opened; the install finishes in that window.")
+    return True
 
 
 def pythonw():
@@ -1679,11 +1812,17 @@ def xml_escape(s):
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
-def install():
+def install(source=None):
     HOME.mkdir(parents=True, exist_ok=True)
     REQUESTS.mkdir(exist_ok=True)
     shutil.copy2(__file__, HOME / "focus_lock.py")
     src_cfg = src_config()
+    try:  # the Update button compares this with the source folder later
+        write_json(installed_info_path(), {
+            "source": str(source or HERE), "sha": file_sha(HOME / "focus_lock.py"),
+            "cfg_sha": file_sha(src_cfg) if src_cfg.exists() else None, "at": iso(now())})
+    except OSError as e:
+        print(f"Could not record the install source (Update button): {e}")
     if src_cfg.exists() and src_cfg.resolve() != CONFIG.resolve():
         new_cfg = read_json(src_cfg, {})
         old = read_json(CONFIG, None)
@@ -1945,17 +2084,25 @@ def selftest():
 # ---------------------------------------------------------------- main
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "--pause"]
+    args = [a for a in sys.argv[1:] if a not in ("--pause", "--pause-on-error")]
     pause = "--pause" in sys.argv
+    pause_on_error = "--pause-on-error" in sys.argv
+    source = None
+    if "--source" in args:
+        i = args.index("--source")
+        source = args[i + 1] if i + 1 < len(args) else None
+        args = args[:i] + args[i + 2:]
+    failed = True
     cmd = args[0] if args else "ui"
     try:
         if cmd in ("install", "uninstall"):
             if not is_admin():
                 if IS_WIN:
-                    relaunch_elevated([cmd])
+                    relaunch_elevated([cmd], source=source)
+                    failed = False
                     return
                 sys.exit(f"Run with sudo: sudo python3 {__file__} {cmd}")
-            install() if cmd == "install" else uninstall()
+            install(source) if cmd == "install" else uninstall()
         elif cmd == "daemon":
             daemon()
         elif cmd == "ui":
@@ -1987,8 +2134,9 @@ def main():
             selftest()
         else:
             print(__doc__)
+        failed = False
     finally:
-        if pause and IS_WIN:
+        if IS_WIN and (pause or (pause_on_error and failed)):
             input("\nPress Enter to close.")
 
 
