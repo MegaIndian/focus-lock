@@ -106,6 +106,21 @@ def update_check(source=None):
     same = new == info.get("sha") and new_cfg == info.get("cfg_sha")
     return ("same" if same else "new"), src
 
+
+def release_check():
+    """Packaged app: ('new' | 'same' | 'offline', None) against the newest GitHub release tag."""
+    import urllib.request
+    try:
+        req = urllib.request.Request("https://api.github.com/repos/MegaIndian/focus-lock/releases/latest",
+                                     headers={"Accept": "application/vnd.github+json", "User-Agent": "FocusLock"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            tag = json.loads(r.read().decode("utf-8")).get("tag_name", "")
+        def ver(v):
+            return tuple(int(x) for x in v.lstrip("vV").split(".") if x.isdigit())
+        return ("new" if ver(tag) > ver(__version__) else "same"), None
+    except Exception:  # noqa: BLE001  (offline, or the repo is private: can't tell)
+        return "offline", None
+
 STATE = HOME / "state.json"
 STATUS = HOME / "status.json"
 REQUESTS = HOME / "requests"
@@ -1647,21 +1662,20 @@ def ui():
             update_btn.configure(text="Updating...", kind="ghost", state="disabled")
         elif st == "new":
             update_btn.configure(text="Update available", kind="primary", state="normal")
+        elif st == "same":
+            update_btn.configure(text="Latest version", kind="ghost", state="disabled")
         else:
             update_btn.configure(text="Update", kind="ghost", state="normal")
 
     def check_update_bg():
         """Look at the source folder off the main thread (a sleeping share can take seconds to answer)."""
-        if FROZEN:  # the packaged app updates from its download page instead
-            upd["state"] = "same"
-            return
         if upd["checking"]:
             return
         upd["checking"] = True
 
         def work():
             try:
-                upd["state"], upd["src"] = update_check()
+                upd["state"], upd["src"] = release_check() if FROZEN else update_check()
             except Exception:  # noqa: BLE001
                 upd["state"] = "offline"
             upd["checking"] = False
@@ -1670,6 +1684,8 @@ def ui():
 
     def do_update():
         if FROZEN:
+            if upd["state"] == "same":
+                return
             import webbrowser
             messagebox.showinfo("Focus Lock", f"You have version {__version__}.\n\nThe download page opens next: "
                                               "run the newest FocusLockSetup.exe to update. Your sites, sets and "
@@ -1679,6 +1695,10 @@ def ui():
         if upd["busy"]:
             return
         state, src = update_check()
+        if state == "same":  # nothing newer: the button just says so
+            upd["state"] = "same"
+            show_update()
+            return
         if state == "nosource":
             from tkinter import filedialog
             messagebox.showinfo("Focus Lock", "Pick the Focus Lock folder to update from once "
@@ -1694,10 +1714,7 @@ def ui():
             messagebox.showinfo("Focus Lock", f"Can't reach the update folder:\n{src}\n\n"
                                               "Check the server share is connected, then try again.")
             return
-        if state == "same":
-            if not messagebox.askyesno("Focus Lock", "You already have the newest version.\n\nReinstall anyway?"):
-                return
-        elif not messagebox.askyesno(
+        if not messagebox.askyesno(
                 "Focus Lock", f"Install the new version from\n{src}?\n\nWindows asks for permission once. "
                               "A running focus session keeps going, and this window reopens on the new version."):
             return
