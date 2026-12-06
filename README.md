@@ -1,0 +1,65 @@
+# Focus Lock
+
+A distraction blocker for Windows (and, more simply, macOS) that you start yourself: pick how long, pick what to block, and it stays on until the time is up. Quitting early takes a typed sentence and a 10-minute wait, so the decision to stop isn't a single click.
+
+One Python file, standard library only (Python 3.8+). The window uses a dark design modelled on T3 Code.
+
+## What it does
+
+- **Set a time.** Type how long or until when (`45`, `1h30`, `3:30 pm`), or press 25 / 50 / 90 min. Starting again while on only ever makes the session longer.
+- **Tick what to block.** One row per thing: YouTube, TikTok, Instagram, Reddit, X / Twitter, Twitch, Netflix, 9gag, Discord, Steam, Epic Games. Rows can cover websites and Windows apps (Discord, Steam and Epic are closed every 5 s while on). **Add website** adds your own. Ticking works any time; unticking only between sessions.
+- **Sets.** Save the boxes ticked now under a name (ships with *Deep work* and *Light*). Mid-session a set can only add blocks.
+- **Focus modes.** "What are you focusing on?" *Editing* opens DaVinci Resolve and keeps it in front for the whole session: any other app brought forward is minimised and the mode's app comes back within half a second. File Explorer, Task Manager and Start stay usable. **Add app...** makes your own mode for any program.
+- **Stop early.** Type the sentence in `stop_phrase`; sites unblock `stop_wait_minutes` later.
+- **Session log.** Every session goes in `sessions.csv` (date, start, end, minutes, kind, ended early).
+
+## How it blocks
+
+- Sites go to `0.0.0.0` in the hosts file (every browser and app); hand edits are undone within 5 s.
+- Chrome and Edge also get them in their `URLBlocklist` policy (Windows), so open tabs show Chrome's "blocked" page at once.
+- A background service (Task Scheduler task **Focus Lock**, runs as SYSTEM) does the blocking and does nothing until a session starts.
+- A per-user **guard** (task **Focus Lock Guard**) keeps a focus mode's app in front; the service restarts it if it is killed.
+
+## Install
+
+Windows:
+
+1. Install Python 3 from python.org.
+2. Copy `config.example.json` to `config.json` and edit it if you like (sites, sets, modes, stop sentence). Without a `config.json` the example is used.
+3. Double-click **Install Focus Lock.bat** and approve the admin prompt. A **Focus Lock** shortcut appears on the desktop.
+
+Re-run the installer after editing `config.json`; what you added or ticked in the window is kept. **Remove Focus Lock.bat** removes the tasks, shortcut, hosts lines and browser policy (the session log is kept).
+
+macOS: `sudo python3 focus_lock.py install` installs a LaunchDaemon (hosts file only, no browser policy).
+
+Files live in `C:\ProgramData\FocusLock` (Windows) once installed.
+
+## Commands
+
+```
+python focus_lock.py ui                         the window
+python focus_lock.py start 50                   focus for 50 minutes (or: start 3:30 pm)
+python focus_lock.py start 2h --mode Editing    focus mode
+python focus_lock.py stop                       ask to stop (unlocks after the wait)
+python focus_lock.py status
+python focus_lock.py selftest                   blocking logic on a scratch hosts file; safe anywhere
+python focus_lock.py install | uninstall
+```
+
+## Config
+
+| Key | What |
+|---|---|
+| `groups` | Tick-box rows: `name`, `sites`, `apps` (process names), `on` |
+| `presets` | Named sets: lists of group names |
+| `modes` | Focus modes: `name`, `app_name`, `windows` (path to the .exe), `mac` (app name), `allow` (other apps allowed in front) |
+| `stop_phrase`, `stop_wait_minutes` | What to type to stop early, and the wait after |
+| `max_focus_minutes` | Longest session allowed |
+| `schedule` | Optional automatic blocks, e.g. `[{"days": "Mon-Fri", "from": "10:00", "to": "12:30"}]`; empty = only when you start it |
+
+## Limits
+
+- A video already playing may keep buffering a minute or two after focus starts; a reload is blocked.
+- Phones aren't covered.
+- An admin can always remove it. The friction is the point, not a cage.
+- Apps running as admin can't be minimised by the guard (a Windows rule).

@@ -1,0 +1,149 @@
+{
+  "groups": [
+    {
+      "name": "YouTube",
+      "sites": [
+        "youtube.com",
+        "youtu.be"
+      ],
+      "apps": [],
+      "on": true
+    },
+    {
+      "name": "TikTok",
+      "sites": [
+        "tiktok.com",
+        "vm.tiktok.com"
+      ],
+      "apps": [],
+      "on": true
+    },
+    {
+      "name": "Instagram",
+      "sites": [
+        "instagram.com"
+      ],
+      "apps": [],
+      "on": true
+    },
+    {
+      "name": "Reddit",
+      "sites": [
+        "reddit.com",
+        "old.reddit.com"
+      ],
+      "apps": [],
+      "on": true
+    },
+    {
+      "name": "X / Twitter",
+      "sites": [
+        "x.com",
+        "twitter.com"
+      ],
+      "apps": [],
+      "on": true
+    },
+    {
+      "name": "Twitch",
+      "sites": [
+        "twitch.tv"
+      ],
+      "apps": [],
+      "on": true
+    },
+    {
+      "name": "Netflix",
+      "sites": [
+        "netflix.com"
+      ],
+      "apps": [],
+      "on": true
+    },
+    {
+      "name": "9gag",
+      "sites": [
+        "9gag.com"
+      ],
+      "apps": [],
+      "on": true
+    },
+    {
+      "name": "Discord",
+      "sites": [
+        "discord.com",
+        "discordapp.com"
+      ],
+      "apps": [
+        "Discord.exe"
+      ],
+      "on": true
+    },
+    {
+      "name": "Steam",
+      "sites": [
+        "steampowered.com",
+        "store.steampowered.com",
+        "steamcommunity.com"
+      ],
+      "apps": [
+        "steam.exe",
+        "steamwebhelper.exe"
+      ],
+      "on": true
+    },
+    {
+      "name": "Epic Games",
+      "sites": [
+        "epicgames.com"
+      ],
+      "apps": [
+        "EpicGamesLauncher.exe"
+      ],
+      "on": true
+    }
+  ],
+  "schedule": [],
+  "stop_wait_minutes": 10,
+  "stop_phrase": "I am choosing distraction over the work I said mattered",
+  "max_focus_minutes": 720,
+  "presets": {
+    "Deep work": [
+      "YouTube",
+      "TikTok",
+      "Instagram",
+      "Reddit",
+      "X / Twitter",
+      "Twitch",
+      "Netflix",
+      "9gag",
+      "Discord",
+      "Steam",
+      "Epic Games"
+    ],
+    "Light": [
+      "YouTube",
+      "TikTok",
+      "Instagram",
+      "Reddit",
+      "X / Twitter",
+      "Twitch",
+      "Netflix",
+      "9gag",
+      "Steam",
+      "Epic Games"
+    ]
+  },
+  "modes": [
+    {
+      "name": "Editing",
+      "app_name": "DaVinci Resolve",
+      "windows": "C:\\Program Files\\Blackmagic Design\\DaVinci Resolve\\Resolve.exe",
+      "mac": "DaVinci Resolve",
+      "allow": [
+        "explorer.exe",
+        "Finder"
+      ]
+    }
+  ]
+}

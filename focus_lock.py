@@ -1,0 +1,1996 @@
+"""Focus Lock: blocks distracting sites and apps while you should be working.
+
+Runs as a background service (SYSTEM on Windows, root on macOS) and, while a
+focus block is on:
+  - points the sites in config.json at 0.0.0.0 in the hosts file (every browser),
+  - adds them to Chrome's and Edge's URLBlocklist policy (Windows; blocks at once
+    in open Chrome windows, shows Chrome's "blocked" page),
+  - closes the apps in config.json every few seconds.
+Focus blocks come from the weekly schedule in config.json or from "Focus now".
+Stopping early takes a typed sentence and a wait (stop_wait_minutes).
+
+  python focus_lock.py install      copy to this computer and start the service (asks for admin)
+  python focus_lock.py uninstall    remove everything and unblock (asks for admin)
+  python focus_lock.py ui           the small window: status, Focus now, Stop early
+  python focus_lock.py start 50     focus for 50 minutes
+  python focus_lock.py start 2h --mode Editing   focus mode: opens its app, keeps it in front
+  python focus_lock.py guard        the per-user part that keeps a mode's app in front
+  python focus_lock.py stop         ask to stop (unlocks after the wait)
+  python focus_lock.py status       print status
+  python focus_lock.py selftest     run the blocking logic on a scratch hosts file
+  python focus_lock.py daemon       the service loop (the scheduled task runs this)
+
+Standard library only. Python 3.8+.
+"""
+import csv
+import datetime as dt
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+IS_WIN = os.name == "nt"
+IS_MAC = sys.platform == "darwin"
+HERE = Path(__file__).resolve().parent
+TASK_NAME = "Focus Lock"
+MAC_LABEL = "com.focuslock.daemon"
+MARK_BEGIN = "# >>> Focus Lock (managed, do not edit) >>>"
+MARK_END = "# <<< Focus Lock <<<"
+LOOP_SECONDS = 5
+WAKE_SECONDS = 0.1  # how often the service looks for a click from the window between full passes
+POLICY_KEYS = [r"SOFTWARE\Policies\Google\Chrome\URLBlocklist",
+               r"SOFTWARE\Policies\Microsoft\Edge\URLBlocklist"]
+DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+
+# ---------------------------------------------------------------- paths
+
+def home_dir():
+    if IS_WIN:
+        return Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "FocusLock"
+    if IS_MAC:
+        return Path("/Library/Application Support/FocusLock")
+    return Path("/var/lib/focuslock")
+
+
+def hosts_path():
+    if IS_WIN:
+        return Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "etc" / "hosts"
+    return Path("/etc/hosts")
+
+
+HOME = home_dir()
+CONFIG = HOME / "config.json"
+
+
+def src_config():
+    """The config next to this script: your config.json, else the shipped config.example.json."""
+    mine = HERE / "config.json"
+    return mine if mine.exists() else HERE / "config.example.json"
+
+STATE = HOME / "state.json"
+STATUS = HOME / "status.json"
+REQUESTS = HOME / "requests"
+LOG = HOME / "sessions.csv"
+ERRLOG = HOME / "errors.log"
+
+
+# ---------------------------------------------------------------- small helpers
+
+def now():
+    return dt.datetime.now()
+
+
+def iso(t):
+    return t.isoformat(timespec="seconds") if t else None
+
+
+def parse(s):
+    return dt.datetime.fromisoformat(s) if s else None
+
+
+def read_json(path, default):
+    for _ in range(5):
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return default
+        except (PermissionError, json.JSONDecodeError):
+            time.sleep(0.1)
+    return default
+
+
+def write_json(path, data):
+    path = Path(path)
+    tmp = path.with_name(path.name + "." + uuid.uuid4().hex[:6] + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    for _ in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.05)
+    tmp.unlink(missing_ok=True)
+
+
+def note_error(msg):
+    try:
+        with open(ERRLOG, "a", encoding="utf-8") as f:
+            f.write(f"{iso(now())} {msg}\n")
+    except OSError:
+        pass
+
+
+def run(cmd, **kw):
+    flags = 0x08000000 if IS_WIN else 0  # CREATE_NO_WINDOW
+    return subprocess.run(cmd, capture_output=True, text=True, creationflags=flags, **kw)
+
+
+def fmt_minutes(seconds):
+    m = max(0, int(round(seconds / 60)))
+    return f"{m // 60} h {m % 60:02d} min" if m >= 60 else f"{m} min"
+
+
+# ---------------------------------------------------------------- config and schedule
+
+KNOWN_GROUPS = [
+    ("YouTube", ["youtube.com", "youtu.be"], []),
+    ("TikTok", ["tiktok.com", "vm.tiktok.com"], []),
+    ("Instagram", ["instagram.com"], []),
+    ("Reddit", ["reddit.com", "old.reddit.com"], []),
+    ("X / Twitter", ["x.com", "twitter.com"], []),
+    ("Twitch", ["twitch.tv"], []),
+    ("Netflix", ["netflix.com"], []),
+    ("9gag", ["9gag.com"], []),
+    ("Discord", ["discord.com", "discordapp.com"], ["Discord.exe"]),
+    ("Steam", ["steampowered.com", "store.steampowered.com", "steamcommunity.com"], ["steam.exe", "steamwebhelper.exe"]),
+    ("Epic Games", ["epicgames.com"], ["EpicGamesLauncher.exe"]),
+]
+
+
+def groups_from_lists(sites, apps):
+    """Old configs had flat sites/apps lists: turn them into tickable groups."""
+    sites, apps = [x for x in sites if x and not x.startswith("#")], list(apps)
+    out = []
+    for name, gs, ga in KNOWN_GROUPS:
+        if any(x in sites for x in gs) or any(a.lower() in [y.lower() for y in apps] for a in ga):
+            out.append({"name": name, "sites": gs, "apps": ga, "on": True})
+            sites = [x for x in sites if x not in gs]
+            apps = [a for a in apps if a.lower() not in [y.lower() for y in ga]]
+    out += [{"name": x, "sites": [x], "apps": [], "on": True} for x in sites]
+    out += [{"name": a, "sites": [], "apps": [a], "on": True} for a in apps]
+    return out
+
+
+def default_presets(groups):
+    names = [g["name"] for g in groups]
+    return {"Deep work": names, "Light": [n for n in names if n != "Discord"]}
+
+
+def matching_preset(cfg_or_status):
+    on = sorted(g["name"] for g in cfg_or_status.get("groups", []) if g.get("on", True))
+    for name, names in (cfg_or_status.get("presets") or {}).items():
+        known = {g["name"] for g in cfg_or_status.get("groups", [])}
+        if sorted(n for n in names if n in known) == on:
+            return name
+    return None
+
+
+def derive(cfg):
+    """sites/apps = what the ticked groups block."""
+    on = [g for g in cfg["groups"] if g.get("on", True)]
+    cfg["sites"] = [x for g in on for x in g.get("sites", [])]
+    cfg["apps"] = [x for g in on for x in g.get("apps", [])]
+    return cfg
+
+
+def load_config(path=None):
+    cfg = read_json(path or CONFIG, None)
+    if cfg is None:
+        cfg = read_json(src_config(), {})
+    if "groups" not in cfg:
+        cfg["groups"] = groups_from_lists(cfg.get("sites", []), cfg.get("apps", []))
+    if not cfg.get("presets"):
+        cfg["presets"] = default_presets(cfg["groups"])
+    derive(cfg)
+    cfg.setdefault("schedule", [])
+    cfg.setdefault("stop_wait_minutes", 10)
+    cfg.setdefault("stop_phrase", "I am choosing to stop focusing")
+    cfg.setdefault("max_focus_minutes", 720)
+    cfg.setdefault("modes", [])
+    return cfg
+
+
+def find_mode(cfg, name):
+    return next((m for m in cfg.get("modes", []) if m.get("name") == name), None) if name else None
+
+
+def domains(cfg):
+    out = []
+    for s in cfg["sites"]:
+        s = s.strip().lower()
+        if not s or s.startswith("#"):
+            continue
+        out.append(s)
+        if s.count(".") == 1:  # bare domain: also www. and m.
+            out += ["www." + s, "m." + s]
+    seen, result = set(), []
+    for d in out:
+        if d not in seen:
+            seen.add(d)
+            result.append(d)
+    return result
+
+
+def day_set(spec):
+    spec = spec.strip().lower()
+    if spec in ("daily", "every day", "all"):
+        return set(range(7))
+    if spec in ("weekdays",):
+        return set(range(5))
+    if spec in ("weekends",):
+        return {5, 6}
+    result = set()
+    for part in spec.split(","):
+        part = part.strip()[:7]
+        if "-" in part:
+            a, b = [p.strip()[:3] for p in part.split("-", 1)]
+            i, j = DAYS.index(a), DAYS.index(b)
+            k = i
+            while True:
+                result.add(k)
+                if k == j:
+                    break
+                k = (k + 1) % 7
+        elif part:
+            result.add(DAYS.index(part[:3]))
+    return result
+
+
+def scheduled_block(cfg, t):
+    """(start, end) of the schedule block covering time t, or None."""
+    for b in cfg["schedule"]:
+        if b.get("off"):
+            continue
+        if t.weekday() not in day_set(b.get("days", "daily")):
+            continue
+        h1, m1 = map(int, b["from"].split(":"))
+        h2, m2 = map(int, b["to"].split(":"))
+        start = t.replace(hour=h1, minute=m1, second=0, microsecond=0)
+        end = t.replace(hour=h2, minute=m2, second=0, microsecond=0)
+        if end <= start:
+            end += dt.timedelta(days=1)
+        if start <= t < end:
+            return start, end
+    return None
+
+
+def next_block(cfg, t):
+    for i in range(0, 8 * 24 * 4):
+        probe = (t + dt.timedelta(minutes=15 * i)).replace(second=0, microsecond=0)
+        blk = scheduled_block(cfg, probe)
+        if blk and blk[0] > t:
+            return blk
+    return None
+
+
+# ---------------------------------------------------------------- decision
+
+def decide(cfg, st, t):
+    """Apply pending stop and work out whether focus is on. Mutates st."""
+    stop_at = parse(st.get("stop_at"))
+    if stop_at and t >= stop_at:
+        st["manual_until"] = None
+        blk = scheduled_block(cfg, t)
+        st["skip_until"] = iso(blk[1]) if blk else st.get("skip_until")
+        st["stop_at"] = None
+        st["ended_early"] = True
+    manual_until = parse(st.get("manual_until"))
+    if manual_until and manual_until <= t:
+        st["manual_until"] = manual_until = None
+    skip_until = parse(st.get("skip_until"))
+    blk = scheduled_block(cfg, t)
+    if blk and skip_until and skip_until >= blk[1]:
+        blk = None
+    ends = []
+    kind = []
+    if manual_until:
+        ends.append(manual_until)
+        kind.append("focus now")
+    if blk:
+        ends.append(blk[1])
+        kind.append("schedule")
+    if not ends:
+        st["stop_at"] = None  # a stop asked for a block that already ended
+    return (bool(ends), max(ends) if ends else None, " + ".join(kind))
+
+
+def handle_requests(cfg, st, t):
+    if not REQUESTS.is_dir():
+        return
+    for f in sorted(REQUESTS.glob("*.json")):
+        req = read_json(f, {})
+        try:
+            f.unlink()
+        except OSError:
+            pass
+        act = req.get("action")
+        if act == "start":
+            mins = max(1, min(int(req.get("minutes", 25)), int(cfg["max_focus_minutes"])))
+            until = t + dt.timedelta(minutes=mins)
+            cur = parse(st.get("manual_until"))
+            st["manual_until"] = iso(max(until, cur) if cur and cur > t else until)
+            st["stop_at"] = None
+            want = req.get("mode")
+            if want and find_mode(cfg, want):
+                if st.get("mode") and st["mode"] != want:
+                    st["refused"] = f"Still in {st['mode']} until this session ends"
+                else:
+                    st["mode"] = want
+        elif act == "add_mode":
+            name = (req.get("name") or "").strip()[:40]
+            path = (req.get("path") or "").strip()
+            if not name or not path:
+                continue
+            m = find_mode(cfg, name)
+            if m and st.get("session_start") and st.get("mode") == name:
+                st["refused"] = f"{name} can't change during its own session"
+                continue
+            if not m:
+                m = {"name": name, "allow": ["explorer.exe", "Finder"]}
+                cfg["modes"].append(m)
+            m["windows" if IS_WIN else "mac"] = path
+            m["app_name"] = req.get("app_name") or m.get("app_name") or app_label(path)
+            st["config_dirty"] = True
+        elif act == "remove_mode":
+            m = find_mode(cfg, req.get("name"))
+            if not m:
+                continue
+            if st.get("mode") == m["name"]:
+                st["refused"] = f"{m['name']} is on until this session ends"
+                continue
+            cfg["modes"].remove(m)
+            st["config_dirty"] = True
+        elif act == "stop":
+            if req.get("phrase", "").strip().lower() != cfg["stop_phrase"].strip().lower():
+                continue
+            if not st.get("stop_at"):
+                st["stop_at"] = iso(t + dt.timedelta(minutes=int(cfg["stop_wait_minutes"])))
+                st["stops_asked"] = st.get("stops_asked", 0) + 1
+        elif act == "cancel_stop":
+            st["stop_at"] = None
+        elif act == "add_site":
+            site = clean_site(req.get("site", ""))
+            if not site:
+                continue
+            g = next((g for g in cfg["groups"] if site in g.get("sites", []) or g["name"] == site), None)
+            if g:
+                g["on"] = True
+            else:
+                cfg["groups"].append({"name": site, "sites": [site], "apps": [], "on": True})
+                for names in cfg["presets"].values():  # a new distraction belongs in every set
+                    names.append(site)
+            st["config_dirty"] = True
+        elif act in ("toggle", "remove", "remove_site"):
+            name = req.get("name") or clean_site(req.get("site", ""))
+            g = next((g for g in cfg["groups"] if g["name"] == name or name in g.get("sites", [])), None)
+            if not g:
+                continue
+            loosen = act != "toggle" or not req.get("on")
+            if loosen and st.get("session_start") and g.get("on", True):
+                st["refused"] = f"{g['name']} stays blocked until this focus session ends"
+                continue
+            if act == "toggle":
+                g["on"] = bool(req.get("on"))
+            else:
+                cfg["groups"].remove(g)
+                for names in cfg["presets"].values():
+                    if g["name"] in names:
+                        names.remove(g["name"])
+            st["config_dirty"] = True
+        elif act == "apply_preset":
+            names = cfg["presets"].get(req.get("name"))
+            if names is None:
+                continue
+            kept = []
+            for g in cfg["groups"]:
+                want = g["name"] in names
+                if not want and g.get("on", True) and st.get("session_start"):
+                    kept.append(g["name"])  # can only add blocks mid-session
+                    continue
+                g["on"] = want
+            if kept:
+                st["refused"] = ", ".join(kept) + " stay blocked until this focus session ends"
+            st["config_dirty"] = True
+        elif act == "save_preset":
+            name = " ".join(str(req.get("name", "")).split())[:30]
+            if not name:
+                continue
+            cfg["presets"][name] = [g["name"] for g in cfg["groups"] if g.get("on", True)]
+            st["config_dirty"] = True
+        elif act == "delete_preset":
+            if cfg["presets"].pop(req.get("name"), None) is not None:
+                st["config_dirty"] = True
+        derive(cfg)
+
+
+def clean_site(s):
+    """'https://www.YouTube.com/watch?v=1' -> 'youtube.com'."""
+    s = s.strip().lower()
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    s = s.split("/", 1)[0].split("?", 1)[0].split(":", 1)[0]
+    for pre in ("www.", "m.", "mobile."):
+        if s.startswith(pre) and s.count(".") >= 2:
+            s = s[len(pre):]
+    if "." not in s or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789.-" for c in s):
+        return ""
+    return s
+
+
+# ---------------------------------------------------------------- blocking: hosts
+
+def hosts_block(names):
+    lines = [MARK_BEGIN]
+    for d in names:
+        lines.append(f"0.0.0.0 {d}")
+        lines.append(f":: {d}")
+    lines.append(MARK_END)
+    return lines
+
+
+def strip_section(text):
+    out, inside = [], False
+    for line in text.splitlines():
+        if line.strip() == MARK_BEGIN:
+            inside = True
+            continue
+        if line.strip() == MARK_END:
+            inside = False
+            continue
+        if not inside:
+            out.append(line)
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def set_hosts(names, path=None):
+    """Make the hosts file hold exactly our block for names (none = removed). True if changed."""
+    path = Path(path or hosts_path())
+    raw = path.read_bytes() if path.exists() else b""
+    text = raw.decode("utf-8", errors="replace")
+    nl = "\r\n" if "\r\n" in text or (IS_WIN and not text) else "\n"
+    lines = strip_section(text)
+    if names:
+        lines += [""] + hosts_block(names)
+    new = nl.join(lines) + nl
+    if new == text:
+        return False
+    try:
+        os.chmod(path, 0o644) if not IS_WIN else None
+    except OSError:
+        pass
+    if IS_WIN:
+        run(["attrib", "-R", str(path)])
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(new)
+    return True
+
+
+def flush_dns():
+    if IS_WIN:
+        run(["ipconfig", "/flushdns"])
+    elif IS_MAC:
+        run(["dscacheutil", "-flushcache"])
+        run(["killall", "-HUP", "mDNSResponder"])
+
+
+# ---------------------------------------------------------------- blocking: browser policy (Windows)
+
+def set_policy(names, st):
+    """Chrome and Edge URLBlocklist. Keeps any entries someone else put there."""
+    if not IS_WIN:
+        return False
+    import winreg
+    ours_all = st.setdefault("policy_ours", {})
+    want = [d for d in names if not d.startswith(("www.", "m."))]
+    changed = False
+    for keypath in POLICY_KEYS:
+        ours = set(ours_all.get(keypath, []))
+        try:
+            key = winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, keypath, 0,
+                                     winreg.KEY_READ | winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY)
+        except OSError as e:
+            note_error(f"policy open {keypath}: {e}")
+            continue
+        with key:
+            vals, i = {}, 0
+            while True:
+                try:
+                    n, v, _ = winreg.EnumValue(key, i)
+                except OSError:
+                    break
+                vals[n] = v
+                i += 1
+            current = [vals[k] for k in sorted((k for k in vals if k.isdigit()), key=int)]
+            foreign = [v for v in current if v not in ours]
+            desired = foreign + [d for d in want if d not in foreign]
+            if desired != current:
+                for k in vals:
+                    if k.isdigit():
+                        winreg.DeleteValue(key, k)
+                for n, v in enumerate(desired, 1):
+                    winreg.SetValueEx(key, str(n), 0, winreg.REG_SZ, v)
+                changed = True
+        ours_all[keypath] = [d for d in want if d not in foreign]
+        if not desired:
+            try:
+                winreg.DeleteKeyEx(winreg.HKEY_LOCAL_MACHINE, keypath, winreg.KEY_WOW64_64KEY, 0)
+            except OSError:
+                pass
+            ours_all.pop(keypath, None)
+    return changed
+
+
+# ---------------------------------------------------------------- blocking: apps
+
+def running_processes():
+    if IS_WIN:
+        r = run(["tasklist", "/FO", "CSV", "/NH"])
+        return {row[0].lower() for row in csv.reader(r.stdout.splitlines()) if row}
+    r = run(["ps", "-axo", "comm="])
+    return {Path(line.strip()).name.lower() for line in r.stdout.splitlines() if line.strip()}
+
+
+def close_apps(apps):
+    if not apps:
+        return []
+    running = running_processes()
+    closed = []
+    for a in apps:
+        if a.lower() in running:
+            if IS_WIN:
+                run(["taskkill", "/F", "/T", "/IM", a])
+            else:
+                run(["pkill", "-x", a])
+            closed.append(a)
+    return closed
+
+
+# ---------------------------------------------------------------- session log
+
+def log_session(start, end, kind, ended_early):
+    new = not LOG.exists()
+    try:
+        with open(LOG, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["date", "start", "end", "minutes", "kind", "ended_early"])
+            w.writerow([start.date().isoformat(), start.strftime("%H:%M"), end.strftime("%H:%M"),
+                        int((end - start).total_seconds() // 60), kind, "yes" if ended_early else "no"])
+    except OSError as e:
+        note_error(f"log: {e}")
+
+
+# ---------------------------------------------------------------- service loop
+
+def tick(cfg, st, t, hosts_file=None, do_policy=True, do_apps=True, cfg_path=None):
+    handle_requests(cfg, st, t)
+    if st.pop("config_dirty", False):
+        try:
+            write_json(cfg_path or CONFIG, {k: v for k, v in cfg.items() if k not in ("sites", "apps")})
+        except OSError as e:
+            note_error(f"config save: {e}")
+    active, until, kind = decide(cfg, st, t)
+    if not st.get("manual_until"):
+        st["mode"] = None  # a mode lasts as long as the session that started it
+    mode = find_mode(cfg, st.get("mode")) if active else None
+    if mode:
+        kind = f"{kind}: {mode['name']}"
+    names = domains(cfg) if active else []
+    changed = False
+    try:
+        changed |= set_hosts(names, hosts_file)
+    except OSError as e:
+        note_error(f"hosts: {e}")
+    if do_policy:
+        try:
+            changed |= set_policy(names, st)
+        except Exception as e:  # noqa: BLE001
+            note_error(f"policy: {e}")
+    if changed and not hosts_file:
+        flush_dns()
+    closed = close_apps(cfg["apps"]) if active and do_apps else []
+    # session bookkeeping
+    if active and not st.get("session_start"):
+        st["session_start"], st["session_kind"], st["ended_early"] = iso(t), kind, False
+    if not active and st.get("session_start"):
+        log_session(parse(st["session_start"]), t, st.get("session_kind", ""), st.get("ended_early"))
+        st["session_start"] = None
+        st["ended_early"] = False
+    nb = None if active else next_block(cfg, t)
+    status = {
+        "updated": iso(t), "active": active, "until": iso(until), "kind": kind,
+        "stop_at": st.get("stop_at"), "closed_apps": closed,
+        "next_block": iso(nb[0]) if nb else None,
+        "stop_phrase": cfg["stop_phrase"], "stop_wait_minutes": cfg["stop_wait_minutes"],
+        "sites": cfg["sites"],
+        "apps": cfg["apps"],
+        "groups": cfg["groups"],
+        "presets": cfg["presets"],
+        "modes": cfg["modes"],
+        "mode": mode,
+        "session_start": st.get("session_start"),
+        "note": st.pop("refused", None),
+    }
+    return status
+
+
+# ---------------------------------------------------------------- focus modes: keep one app in front
+
+GUARD_TASK = "Focus Lock Guard"
+GUARD_BEAT = "guard.beat"  # in REQUESTS (users may write there); not .json so the service ignores it
+# Never pushed back: Windows' own screens, Start/search, Task Manager (to end a frozen app), Focus Lock itself.
+ALWAYS_OK = {"shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe",
+             "lockapp.exe", "consent.exe", "logonui.exe", "taskmgr.exe", "pythonw.exe", "python.exe",
+             "credentialuibroker.exe", "loginwindow", "python", "python3", "dock", "systemuiserver"}
+DESKTOP_CLASSES = {"progman", "workerw"}
+TASKBAR_CLASSES = {"shell_traywnd", "shell_secondarytraywnd"}
+
+
+def app_label(path):
+    """'C:\\...\\Resolve.exe' -> 'Resolve'; '/Applications/DaVinci Resolve.app' -> 'DaVinci Resolve'."""
+    import ntpath
+    name = ntpath.basename(path.rstrip("\\/")) if "\\" in path else Path(path.rstrip("/")).name
+    for ext in (".exe", ".app", ".lnk"):
+        if name.lower().endswith(ext):
+            name = name[: -len(ext)]
+    return name
+
+
+def mode_target(mode, win=None):
+    """(what to launch, the process/app name to keep in front, lowercased) on this computer."""
+    import ntpath
+    win = IS_WIN if win is None else win
+    if win:
+        path = mode.get("windows") or ""
+        return path, ntpath.basename(path).lower()
+    app = mode.get("mac") or ""
+    return app, app_label(app).lower()
+
+
+def guard_action(fg_name, fg_class, target, allow):
+    """What to do about the window in front: 'ok', 'front' (bring the app back) or 'push' (minimise it too)."""
+    if not fg_name:
+        return "ok"
+    fg = fg_name.lower()
+    if fg == target or fg in ALWAYS_OK:
+        return "ok"
+    cls = (fg_class or "").lower()
+    if fg == "explorer.exe" and cls in DESKTOP_CLASSES:
+        return "front"  # Win+D / show desktop
+    if fg == "explorer.exe" and cls in TASKBAR_CLASSES:
+        return "ok"  # clicking the taskbar; whatever opens next gets checked
+    if fg in {a.lower() for a in allow}:
+        return "ok"
+    return "push"
+
+
+class WinDesk:
+    """The few user32/kernel32 calls the guard needs (ctypes, nothing to install)."""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes as w
+        self.c, self.w = ctypes, w
+        u = self.u = ctypes.WinDLL("user32", use_last_error=True)
+        k = self.k = ctypes.WinDLL("kernel32", use_last_error=True)
+        u.GetForegroundWindow.restype = w.HWND
+        u.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+        u.ShowWindow.argtypes = [w.HWND, ctypes.c_int]
+        u.SetForegroundWindow.argtypes = [w.HWND]
+        u.BringWindowToTop.argtypes = [w.HWND]
+        u.IsWindowVisible.argtypes = [w.HWND]
+        u.IsIconic.argtypes = [w.HWND]
+        u.GetWindow.argtypes = [w.HWND, w.UINT]
+        u.GetWindow.restype = w.HWND
+        u.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+        u.GetWindowTextLengthW.argtypes = [w.HWND]
+        u.keybd_event.argtypes = [w.BYTE, w.BYTE, w.DWORD, ctypes.c_void_p]
+        self.EnumProc = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+        u.EnumWindows.argtypes = [self.EnumProc, w.LPARAM]
+        k.OpenProcess.restype = w.HANDLE
+        k.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+        k.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
+        k.CloseHandle.argtypes = [w.HANDLE]
+        self.names = {}
+
+    def exe(self, hwnd):
+        pid = self.w.DWORD()
+        self.u.GetWindowThreadProcessId(hwnd, self.c.byref(pid))
+        pid = pid.value
+        if pid in self.names:
+            return self.names[pid]
+        name = None
+        h = self.k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if h:
+            buf, size = self.c.create_unicode_buffer(1024), self.w.DWORD(1024)
+            if self.k.QueryFullProcessImageNameW(h, 0, buf, self.c.byref(size)):
+                name = buf.value.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+            self.k.CloseHandle(h)
+        self.names[pid] = name
+        return name
+
+    def cls(self, hwnd):
+        buf = self.c.create_unicode_buffer(256)
+        self.u.GetClassNameW(hwnd, buf, 256)
+        return buf.value
+
+    def foreground(self):
+        h = self.u.GetForegroundWindow()
+        return (h, self.exe(h), self.cls(h)) if h else (None, None, None)
+
+    def windows_of(self, exe):
+        found = []
+
+        def cb(h, _):
+            if (self.u.IsWindowVisible(h) and not self.u.GetWindow(h, 4)  # GW_OWNER: top-level only
+                    and self.u.GetWindowTextLengthW(h) > 0 and self.exe(h) == exe):
+                found.append(h)
+            return True
+        self.names = {}  # process ids get reused; look them up afresh each round
+        self.u.EnumWindows(self.EnumProc(cb), 0)
+        return found
+
+    def push_back(self, hwnd):
+        self.u.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+
+    def bring(self, hwnd):
+        if self.u.IsIconic(hwnd):
+            self.u.ShowWindow(hwnd, 9)  # SW_RESTORE
+        if not self.u.SetForegroundWindow(hwnd):
+            self.u.keybd_event(0x12, 0, 0, None)  # a tap of Alt lets a background app take the front
+            self.u.keybd_event(0x12, 0, 2, None)
+            self.u.SetForegroundWindow(hwnd)
+        self.u.BringWindowToTop(hwnd)
+
+    def launch(self, path):
+        os.startfile(path)  # noqa: S606 (his own app, from his own config)
+
+
+class MacDesk:
+    """Front app by name through lsappinfo (no permission prompt); open -a brings an app back."""
+
+    def foreground(self):
+        asn = run(["lsappinfo", "front"]).stdout.strip()
+        out = run(["lsappinfo", "info", "-only", "name", asn]).stdout if asn else ""
+        name = out.split("=", 1)[1].strip().strip('"') if "=" in out else None
+        return None, (name.lower() if name else None), ""
+
+    def windows_of(self, name):
+        out = run(["lsappinfo", "find", f"name={name}"]).stdout.strip()
+        return [name] if out else []
+
+    def push_back(self, _):
+        pass  # bringing the app back is enough on a Mac
+
+    def bring(self, name):
+        run(["open", "-a", name])
+
+    def launch(self, app):
+        run(["open", "-a", app])
+
+
+def single_instance():
+    """True if this is the only guard running for this user."""
+    if IS_WIN:
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateMutexW.restype = ctypes.c_void_p
+        single_instance.handle = k.CreateMutexW(None, False, "Local\\FocusLockGuard")
+        return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+    import fcntl
+    single_instance.fh = open(Path(tempfile.gettempdir()) / f"focuslock-guard-{os.getuid()}.lock", "w")
+    try:
+        fcntl.flock(single_instance.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def guard():
+    """Runs as the signed-in user. While a focus mode is on: opens its app and keeps it in front."""
+    if not single_instance():
+        return
+    desk = WinDesk() if IS_WIN else MacDesk()
+    session, launched, last_beat, last_bring = None, 0.0, 0.0, 0.0
+    while True:
+        if not REQUESTS.is_dir():
+            return  # uninstalled
+        if time.time() - last_beat > 5:
+            try:
+                (REQUESTS / GUARD_BEAT).write_text(iso(now()), encoding="utf-8")
+            except OSError:
+                pass
+            last_beat = time.time()
+        s = read_json(STATUS, {})
+        fresh = s.get("updated") and (now() - parse(s["updated"])).total_seconds() < 60
+        mode = s.get("mode") if fresh and s.get("active") else None
+        if not mode:
+            session = None
+            time.sleep(1.5)
+            continue
+        try:
+            if s.get("session_start") != session:
+                session, launched = s.get("session_start"), 0.0
+            launch, target = mode_target(mode)
+            mine = desk.windows_of(target)
+            if not mine and launch and time.time() - launched > 60:
+                desk.launch(launch)
+                launched = time.time()
+            h, fg, cls = desk.foreground()
+            act = guard_action(fg, cls, target, mode.get("allow", []))
+            if act == "push" and h:
+                desk.push_back(h)
+            if act != "ok" and mine and (IS_WIN or time.time() - last_bring > 1.5):
+                desk.bring(mine[0])
+                last_bring = time.time()
+        except Exception as e:  # noqa: BLE001
+            try:
+                with open(REQUESTS / "guard-errors.log", "a", encoding="utf-8") as f:
+                    f.write(f"{iso(now())} {e!r}\n")
+            except OSError:
+                pass
+            time.sleep(2)
+        time.sleep(0.4)
+
+
+def start_guard():
+    """Start the guard as this user (the window calls this; a second copy exits by itself)."""
+    script = HOME / "focus_lock.py" if (HOME / "focus_lock.py").exists() else Path(__file__)
+    if IS_WIN:
+        subprocess.Popen([pythonw(), str(script), "guard"], cwd=str(script.parent),
+                         creationflags=0x00000008 | 0x00000200, close_fds=True)
+    else:
+        subprocess.Popen([sys.executable, str(script), "guard"], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def guard_quiet(seconds=20):
+    beat = REQUESTS / GUARD_BEAT
+    try:
+        return time.time() - beat.stat().st_mtime > seconds
+    except OSError:
+        return True
+
+
+def kick_guard(status, last_kick):
+    """Service side: a mode is on but the guard went quiet (closed or killed): start it again."""
+    if not (status.get("mode") and IS_WIN):
+        return last_kick
+    if guard_quiet() and time.time() - last_kick > 30:
+        run(["schtasks", "/Run", "/TN", GUARD_TASK])
+        return time.time()
+    return last_kick
+
+
+def daemon():
+    HOME.mkdir(parents=True, exist_ok=True)
+    REQUESTS.mkdir(exist_ok=True)
+    if not IS_WIN:
+        os.chmod(REQUESTS, 0o1777)
+    last_kick = 0.0
+    woken = False
+    while True:
+        try:
+            cfg = load_config()
+            st = read_json(STATE, {})
+            # a click from the window: answer it at once; the app sweep (tasklist, slowest part) waits for the full pass
+            status = tick(cfg, st, now(), do_apps=not woken)
+            write_json(STATE, st)
+            write_json(STATUS, status)
+            last_kick = kick_guard(status, last_kick)
+        except Exception as e:  # noqa: BLE001
+            note_error(f"loop: {e!r}")
+        woken = wait_for_request(LOOP_SECONDS)
+
+
+def wait_for_request(seconds):
+    """Sleep up to `seconds`, waking within WAKE_SECONDS when the window drops a request. True if woken."""
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            if any(REQUESTS.glob("*.json")):
+                return True
+        except OSError:
+            pass
+        time.sleep(WAKE_SECONDS)
+    return False
+
+
+# ---------------------------------------------------------------- client side
+
+def send(action, **kw):
+    if not REQUESTS.is_dir():
+        sys.exit("Focus Lock is not installed on this computer (run: python focus_lock.py install).")
+    req = {"action": action, "at": iso(now()), **kw}
+    (REQUESTS / f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}.json").write_text(json.dumps(req), encoding="utf-8")
+
+
+def read_status():
+    s = read_json(STATUS, None)
+    if not s:
+        return None, "Focus Lock is not running."
+    age = (now() - parse(s["updated"])).total_seconds()
+    if age > 60:
+        return s, "Focus Lock service has stopped (last seen %s)." % s["updated"]
+    return s, None
+
+
+def status_text(s, err):
+    if err and not s:
+        return err
+    t = now()
+    if s["active"]:
+        left = (parse(s["until"]) - t).total_seconds()
+        line = f"FOCUS ON ({s['kind']}): {fmt_minutes(left)} left, until {parse(s['until']):%I:%M %p}"
+        if s.get("stop_at"):
+            line += f"\nStopping in {fmt_minutes((parse(s['stop_at']) - t).total_seconds())}"
+    else:
+        line = "Not blocking. Pick a time to start."
+        if s.get("next_block"):
+            line += f" Next scheduled block {parse(s['next_block']):%a %I:%M %p}."
+    return (err + "\n" if err else "") + line
+
+
+def status_stamp():
+    try:
+        return STATUS.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def wait_for_update(prev, seconds=12):
+    end = time.time() + seconds
+    while time.time() < end:
+        s = read_json(STATUS, {})
+        if s.get("updated") != prev:
+            return
+        time.sleep(0.5)
+
+
+def parse_length(text, t=None):
+    """'45' or '45m' -> 45; '1h30' / '1:30h' -> 90; '3:30 pm' / '15:30' -> minutes until then."""
+    t = t or now()
+    x = text.strip().lower().replace(" ", "")
+    if not x:
+        return None
+    if x.endswith(("am", "pm")) or (":" in x and not x.endswith("h")):
+        ampm = x[-2:] if x.endswith(("am", "pm")) else ""
+        x2 = x[:-2] if ampm else x
+        h, _, m = x2.partition(":")
+        if not h.isdigit() or (m and not m.isdigit()):
+            return None
+        h, m = int(h), int(m or 0)
+        if ampm == "pm" and h < 12:
+            h += 12
+        if ampm == "am" and h == 12:
+            h = 0
+        if h > 23 or m > 59:
+            return None
+        end = t.replace(hour=h, minute=m, second=0, microsecond=0)
+        if not ampm and end <= t and h < 12:
+            end += dt.timedelta(hours=12)  # '3:30' after 3:30 AM means PM
+        if end <= t:
+            end += dt.timedelta(days=1)
+        return max(1, int(round((end - t).total_seconds() / 60)))
+    if "h" in x:
+        h, _, m = x.partition("h")
+        h = h.rstrip(":")
+        m = m.rstrip("m").lstrip(":")
+        if not h.replace(".", "", 1).isdigit() or (m and not m.isdigit()):
+            return None
+        return int(float(h) * 60) + int(m or 0)
+    x = x.rstrip("min").rstrip("m")
+    return int(x) if x.isdigit() and int(x) > 0 else None
+
+
+def ui():
+    import tkinter as tk
+    import tkinter.font as tkfont
+    from tkinter import simpledialog, messagebox, ttk
+
+    # T3 Code dark palette (taken from the T3 Code app's own stylesheet, 2026-12-06)
+    C = {
+        "bg": "#000000", "card": "#111111", "border": "#242424", "input": "#0a0a0a", "input_line": "#2e2e2e",
+        "hover": "#191a1d", "row_hover": "#161616", "fg": "#f1f3f7", "muted": "#a3a3a3", "faint": "#6b6b6b",
+        "primary": "#346bf1", "primary_hover": "#4a7cf3", "primary_soft": "#101b36", "primary_text": "#c9d7ff",
+        "on": "#34d399", "warn": "#fbbf24", "danger": "#f87171", "secondary": "#1a1a1a",
+    }
+    bg, fg, muted = C["bg"], C["fg"], C["muted"]
+
+    root = tk.Tk()
+    root.title("Focus Lock")
+    root.geometry("540x920")
+    root.minsize(440, 640)
+    root.configure(bg=bg)
+
+    if IS_WIN:  # dark title bar, like T3 Code's window
+        try:
+            import ctypes
+            root.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+            val = ctypes.c_int(1)
+            for attr in (20, 19):
+                if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                    break
+        except Exception:
+            pass
+
+    fams = set(tkfont.families(root))
+    fam = next((f for f in ("Inter", "Inter Variable", "Segoe UI Variable Text", "Segoe UI", "SF Pro Text",
+                            "Helvetica Neue") if f in fams), "TkDefaultFont")
+    font = (fam, 10)
+    small = (fam, 9)
+    strong = (fam, 10, "bold")
+    big_font = (fam, 16, "bold")
+
+    st = ttk.Style(root)
+    try:
+        st.theme_use("clam")
+    except tk.TclError:
+        pass
+    st.layout("T3.Vertical.TScrollbar",
+              [("Vertical.Scrollbar.trough", {"children": [("Vertical.Scrollbar.thumb",
+                                                             {"expand": "1", "sticky": "nswe"})], "sticky": "ns"})])
+    st.configure("T3.Vertical.TScrollbar", background="#2a2a2a", troughcolor=C["card"], bordercolor=C["card"],
+                 lightcolor="#2a2a2a", darkcolor="#2a2a2a", gripcount=0, arrowsize=6, relief="flat")
+    st.map("T3.Vertical.TScrollbar", background=[("active", "#3a3a3a")])
+
+    def round_rect(cv, x1, y1, x2, y2, r, **kw):
+        r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
+        pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+               x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+        return cv.create_polygon(pts, smooth=True, **kw)
+
+    class Btn(tk.Canvas):
+        """Rounded T3-style button. kind: primary, secondary, ghost, chip, chip_on, danger."""
+
+        def __init__(self, parent, text, command=None, kind="secondary", size="md", minwidth=0, state="normal"):
+            self._bg = parent.cget("bg")
+            super().__init__(parent, bg=self._bg, highlightthickness=0, borderwidth=0, cursor="hand2")
+            self._text, self._cmd, self._kind, self._state = text, command, kind, state
+            self._font = small if size == "sm" else font
+            self._h = 26 if size == "sm" else 32
+            self._minw, self._hot, self._down = minwidth, False, False
+            self.bind("<Enter>", lambda e: self._set(hot=True))
+            self.bind("<Leave>", lambda e: self._set(hot=False, down=False))
+            self.bind("<ButtonPress-1>", lambda e: self._set(down=True))
+            self.bind("<ButtonRelease-1>", self._release)
+            self._draw()
+
+        def _set(self, hot=None, down=None):
+            if hot is not None:
+                self._hot = hot
+            if down is not None:
+                self._down = down
+            self._draw()
+
+        def _release(self, e):
+            fire = self._down and self._hot and self._state != "disabled"
+            self._set(down=False)
+            if fire and self._cmd:
+                self._cmd()
+
+        def set_bg(self, color):
+            self._bg = color
+            super().configure(bg=color)
+            self._draw()
+
+        def _colors(self):
+            k, hot, off = self._kind, self._hot, self._state == "disabled"
+            if off:
+                fill = {"primary": "#1c2a4f", "ghost": "", "chip_on": C["primary_soft"]}.get(k, C["secondary"])
+                return fill, (C["border"] if k not in ("ghost", "primary") else fill), C["faint"]
+            if k == "primary":
+                f = C["primary_hover"] if hot else C["primary"]
+                return f, f, "#ffffff"
+            if k == "ghost":
+                return (C["hover"] if hot else ""), (C["hover"] if hot else ""), (fg if hot else muted)
+            if k == "chip_on":
+                return C["primary_soft"], C["primary"], C["primary_text"]
+            if k == "danger":
+                return (C["hover"] if hot else C["secondary"]), "#5a2a2a", C["danger"]
+            return (C["hover"] if hot else C["secondary"]), (C["input_line"] if hot else C["border"]), fg
+
+        def _draw(self):
+            self.delete("all")
+            f = tkfont.Font(root=self, font=self._font)
+            pad = 10 if self._h < 30 else 14
+            w = max(self._minw, f.measure(self._text) + pad * 2)
+            super().configure(width=w, height=self._h)
+            fill, line, tc = self._colors()
+            if fill or line:
+                round_rect(self, 1, 1, w - 1, self._h - 1, 8, fill=fill or self._bg, outline=line or fill or self._bg)
+            y = self._h / 2 + (1 if self._down and self._state != "disabled" else 0)
+            self.create_text(w / 2, y, text=self._text, fill=tc, font=self._font)
+            super().configure(cursor="arrow" if self._state == "disabled" else "hand2")
+
+        def configure(self, cnf=None, **kw):
+            for key, attr in (("text", "_text"), ("command", "_cmd"), ("state", "_state"), ("kind", "_kind")):
+                if key in kw:
+                    setattr(self, attr, kw.pop(key))
+            if cnf or kw:
+                super().configure(cnf, **kw)
+            self._draw()
+
+        config = configure
+
+    class Tick(tk.Canvas):
+        """Check box (IntVar) or radio dot (StringVar + value), drawn to match T3 Code's controls."""
+
+        def __init__(self, parent, var, value=None, command=None, state="normal"):
+            super().__init__(parent, width=18, height=18, bg=parent.cget("bg"), highlightthickness=0, borderwidth=0,
+                             cursor="hand2")
+            self.var, self.value, self.command, self.state, self.hot = var, value, command, state, False
+            self._trace = var.trace_add("write", lambda *a: self._safe_draw())
+            self.bind("<Destroy>", self._untrace)
+            self.bind("<Enter>", lambda e: self._hover(True))
+            self.bind("<Leave>", lambda e: self._hover(False))
+            self.bind("<Button-1>", lambda e: self.click())
+            self._draw()
+
+        def _untrace(self, e):
+            try:
+                self.var.trace_remove("write", self._trace)
+            except (tk.TclError, ValueError):
+                pass
+
+        def _hover(self, h):
+            self.hot = h
+            self._safe_draw()
+
+        def _safe_draw(self):
+            try:
+                self._draw()
+            except tk.TclError:
+                pass
+
+        def is_on(self):
+            return self.var.get() == self.value if self.value is not None else bool(self.var.get())
+
+        def click(self):
+            if self.state == "disabled":
+                return
+            if self.value is not None:
+                self.var.set(self.value)
+            else:
+                self.var.set(0 if self.var.get() else 1)
+            if self.command:
+                self.command()
+
+        def set_bg(self, color):
+            super().configure(bg=color)
+
+        def _draw(self):
+            self.delete("all")
+            on, off = self.is_on(), self.state == "disabled"
+            line = C["primary"] if on else (C["muted"] if self.hot and not off else C["input_line"])
+            if off:
+                line = "#1f3a7a" if on else C["border"]
+            if self.value is not None:
+                self.create_oval(2, 2, 16, 16, outline=line, width=1.5, fill=C["input"])
+                if on:
+                    self.create_oval(6, 6, 12, 12, outline="", fill=C["primary"] if not off else "#1f3a7a")
+            else:
+                round_rect(self, 2, 2, 16, 16, 4, fill=(line if on else C["input"]), outline=line)
+                if on:
+                    self.create_line(5.5, 9.5, 8, 12, 12.8, 6.2, fill="#ffffff" if not off else C["muted"],
+                                     width=2, capstyle="round", joinstyle="round")
+
+    class Card(tk.Canvas):
+        """Rounded #111 panel with a hairline border; put widgets in .body."""
+
+        def __init__(self, parent, title=None, hint=None, expand=False):
+            super().__init__(parent, bg=bg, highlightthickness=0, borderwidth=0, height=10)
+            self.expand = expand
+            self.body = tk.Frame(self, bg=C["card"])
+            self._win = self.create_window(14, 12, window=self.body, anchor="nw")
+            if title:
+                head = tk.Frame(self.body, bg=C["card"])
+                head.pack(fill="x", pady=(0, 8))
+                tk.Label(head, text=title, font=strong, bg=C["card"], fg=fg).pack(side="left")
+                if hint:
+                    tk.Label(head, text=hint, font=small, bg=C["card"], fg=C["faint"]).pack(side="left", padx=(8, 0))
+            self.body.bind("<Configure>", self._fit)
+            self.bind("<Configure>", self._redraw)
+            # Tk does not map a canvas window lying outside the canvas, so the body's <Configure> alone never
+            # grows a short card; also follow its requested height (rows are rebuilt on refresh).
+            self.after_idle(self._watch)
+
+        def _watch(self):
+            try:
+                self._fit()
+                self.after(250, self._watch)
+            except tk.TclError:
+                pass
+
+        def _fit(self, e=None):
+            if not self.expand:
+                h = self.body.winfo_reqheight() + 24
+                if int(float(self.cget("height"))) != h:
+                    super().configure(height=h)
+
+        def _redraw(self, e):
+            self.delete("bgrect")
+            round_rect(self, 1, 1, e.width - 1, e.height - 1, 12, fill=C["card"], outline=C["border"], tags="bgrect")
+            self.tag_lower("bgrect")
+            self.itemconfigure(self._win, width=max(10, e.width - 28))
+            if self.expand:
+                self.itemconfigure(self._win, height=max(10, e.height - 24))
+
+    def entry(parent, width, size=10):
+        e = tk.Entry(parent, font=(fam, size), width=width, bg=C["input"], fg=fg, insertbackground=fg,
+                     relief="flat", highlightthickness=1, highlightbackground=C["input_line"],
+                     highlightcolor=C["primary"], selectbackground=C["primary"], selectforeground="#ffffff",
+                     disabledbackground=C["input"], disabledforeground=C["faint"])
+        return e
+
+    def paint(widget, color):
+        """Row hover: recolour a row and everything in it."""
+        for w in [widget] + list(widget.winfo_children()):
+            if isinstance(w, (Btn, Tick)):
+                w.set_bg(color)
+            else:
+                try:
+                    w.configure(bg=color)
+                except tk.TclError:
+                    pass
+
+    def hoverable(row):
+        def enter(e):
+            paint(row, C["row_hover"])
+
+        def leave(e):
+            under = row.winfo_containing(e.x_root, e.y_root)
+            if under is None or not str(under).startswith(str(row)):
+                paint(row, C["card"])
+        for w in [row] + list(row.winfo_children()):
+            w.bind("<Enter>", enter, add="+")
+            w.bind("<Leave>", leave, add="+")
+
+    page = tk.Frame(root, bg=bg)
+    page.pack(fill="both", expand=True, padx=16, pady=16)
+
+    # ---- status
+    status_card = Card(page)
+    status_card.pack(fill="x")
+    srow0 = tk.Frame(status_card.body, bg=C["card"])
+    srow0.pack(fill="x")
+    dot = tk.Canvas(srow0, width=12, height=12, bg=C["card"], highlightthickness=0)
+    dot.pack(side="left", padx=(0, 10), pady=(8, 0), anchor="n")
+    dot_id = dot.create_oval(2, 2, 11, 11, fill=C["faint"], outline="")
+    stext = tk.Frame(srow0, bg=C["card"])
+    stext.pack(side="left", fill="x", expand=True)
+    tk.Label(stext, text="FOCUS LOCK", font=(fam, 8, "bold"), bg=C["card"], fg=C["faint"]).pack(anchor="w")
+    big = tk.Label(stext, text="", font=big_font, bg=C["card"], fg=fg, wraplength=420, justify="left")
+    big.pack(anchor="w")
+    note = tk.Label(stext, text="", font=small, bg=C["card"], fg=C["warn"], wraplength=420, justify="left")
+    note.pack(anchor="w")
+
+    def rewrap(e):
+        w = max(200, e.width - 80)
+        big.configure(wraplength=w)
+        note.configure(wraplength=w)
+    page.bind("<Configure>", rewrap, add="+")
+
+    # ---- what to focus on: a mode opens its app and keeps it in front
+    mode_card = Card(page, "What are you focusing on?")
+    mode_card.pack(fill="x", pady=(12, 0))
+    mrow = tk.Frame(mode_card.body, bg=C["card"])
+    mrow.pack(fill="x")
+    mode_var = tk.StringVar(value="")
+    modes_now = {"list": [], "key": None}
+
+    def mode_app(m):
+        launch, _ = mode_target(m)
+        return m.get("app_name") or app_label(launch)
+
+    def add_mode():
+        from tkinter import filedialog
+        if IS_WIN:
+            path = filedialog.askopenfilename(title="Pick the app to lock to",
+                                              filetypes=[("Programs", "*.exe"), ("Shortcuts", "*.lnk")],
+                                              initialdir=os.environ.get("ProgramFiles", "C:\\Program Files"))
+        else:
+            path = filedialog.askdirectory(title="Pick the app (in Applications)", initialdir="/Applications")
+        if not path:
+            return
+        name = simpledialog.askstring("Name this focus", "What is it for? (Editing, Coding, Taxes...)",
+                                      initialvalue=app_label(path), parent=root)
+        if name and name.strip():
+            send("add_mode", name=name.strip(), path=path.replace("/", "\\") if IS_WIN else path,
+                 app_name=app_label(path))
+            mode_var.set(name.strip())
+            soon()
+
+    def remove_mode():
+        name = mode_var.get()
+        if name and messagebox.askyesno("Focus Lock", f"Take {name} off the list?"):
+            send("remove_mode", name=name)
+            mode_var.set("")
+            soon()
+
+    def draw_modes(modes, active, current):
+        for w in mrow.winfo_children():
+            w.destroy()
+        if active:
+            mode_var.set(current or "")
+        state = "disabled" if active else "normal"
+        opts = [("", "Anything", "just block sites")] + [(m["name"], m["name"], f"opens {mode_app(m)}") for m in modes]
+        for value, text, sub in opts:
+            r = tk.Frame(mrow, bg=C["card"])
+            r.pack(fill="x", pady=1)
+            t = Tick(r, mode_var, value=value, state=state)
+            t.pack(side="left", padx=(6, 8), pady=5)
+            a = tk.Label(r, text=text, font=font, bg=C["card"], fg=fg if not active else muted)
+            a.pack(side="left")
+            b = tk.Label(r, text=sub, font=small, bg=C["card"], fg=C["faint"])
+            b.pack(side="left", padx=(8, 0))
+            for w in (r, a, b):
+                w.bind("<Button-1>", lambda e, t=t: t.click())
+            if not active:
+                hoverable(r)
+        brow = tk.Frame(mrow, bg=C["card"])
+        brow.pack(anchor="w", pady=(6, 0))
+        Btn(brow, "+ Add app...", command=add_mode, kind="ghost", size="sm", state=state).pack(side="left")
+        Btn(brow, "Remove picked", command=remove_mode, kind="ghost", size="sm", state=state).pack(side="left",
+                                                                                                   padx=(4, 0))
+
+    # ---- set a time
+    time_card = Card(page, "Focus for how long, or until when?")
+    time_card.pack(fill="x", pady=(12, 0))
+    row = tk.Frame(time_card.body, bg=C["card"])
+    row.pack(fill="x")
+    length = entry(row, 14, 12)
+    length.pack(side="left", ipady=5, ipadx=6)
+    length.insert(0, "50")
+    start_btn = Btn(row, "Start focus", kind="primary", minwidth=120)
+    start_btn.pack(side="left", padx=(8, 0))
+    tk.Label(time_card.body, text="Examples: 45   1h30   3:30 pm", font=small, bg=C["card"],
+             fg=C["faint"]).pack(anchor="w", pady=(6, 0))
+    quick = tk.Frame(time_card.body, bg=C["card"])
+    quick.pack(fill="x", pady=(10, 0))
+
+    def start_with(text):
+        mins = parse_length(text)
+        if not mins:
+            messagebox.showinfo("Focus Lock", "Type minutes (45), hours (1h30) or an end time (3:30 pm).")
+            return
+        until = now() + dt.timedelta(minutes=mins)
+        m = next((x for x in modes_now["list"] if x["name"] == mode_var.get()), None)
+        msg = f"Block sites until {until:%I:%M %p} ({fmt_minutes(mins * 60)})?"
+        if m:
+            launch, _ = mode_target(m)
+            if not launch:
+                messagebox.showinfo("Focus Lock", f"{m['name']} has no app set on this computer. Use Add app... "
+                                                  f"with the same name to pick it.")
+                return
+            if IS_WIN and not Path(launch).exists():
+                messagebox.showinfo("Focus Lock", f"{mode_app(m)} was not found at\n{launch}\n\n"
+                                                  f"Use Add app... with the name {m['name']} to point at it.")
+                return
+            others = ", ".join(a for a in m.get("allow", []) if a.lower().endswith(".exe") == IS_WIN)
+            msg += (f"\n\n{mode_app(m)} opens and stays in front. Any other app you switch to is "
+                    f"minimised and {mode_app(m)} comes back" + (f" (allowed too: {others})." if others else "."))
+        if not messagebox.askyesno("Focus Lock", msg):
+            return
+        send("start", minutes=mins, mode=m["name"] if m else None)
+        if m:
+            start_guard()
+        soon()
+
+    start_btn.configure(command=lambda: start_with(length.get()))
+    length.bind("<Return>", lambda e: start_with(length.get()))
+    for m in (25, 50, 90):
+        Btn(quick, f"{m} min", command=lambda m=m: start_with(str(m)), minwidth=70).pack(side="left", padx=(0, 6))
+
+    stop_btn = Btn(quick, "Stop early...", kind="danger", state="disabled")
+    stop_btn.pack(side="right")
+
+    # ---- what to block: one tick box per thing
+    block_card = Card(page, "Block during focus", "tick what you want", expand=True)
+    block_card.pack(fill="both", expand=True, pady=(12, 0))
+    prow = tk.Frame(block_card.body, bg=C["card"])
+    prow.pack(fill="x", pady=(0, 8))
+    srow = tk.Frame(block_card.body, bg=C["card"])
+    srow.pack(side="bottom", fill="x", pady=(10, 0))
+    box = tk.Frame(block_card.body, bg=C["card"], highlightthickness=1, highlightbackground=C["border"])
+    box.pack(fill="both", expand=True)
+    canvas = tk.Canvas(box, bg=C["card"], highlightthickness=0, borderwidth=0)
+    bar = ttk.Scrollbar(box, orient="vertical", command=canvas.yview, style="T3.Vertical.TScrollbar")
+    rows = tk.Frame(canvas, bg=C["card"])
+    rows.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+    rows_win = canvas.create_window((0, 0), window=rows, anchor="nw")
+    canvas.bind("<Configure>", lambda e: canvas.itemconfigure(rows_win, width=e.width))
+    canvas.configure(yscrollcommand=bar.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    bar.pack(side="right", fill="y", padx=(0, 2), pady=4)
+    canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
+    site_in = entry(srow, 24)
+    site_in.pack(side="left", fill="x", expand=True, ipady=5, ipadx=6)
+    add_btn = Btn(srow, "Add website")
+    add_btn.pack(side="left", padx=(8, 0))
+    shown = {"key": None, "active": None}
+    tick_vars = {}
+
+    def describe(g):
+        parts = []
+        if g.get("apps"):
+            parts.append("Windows app")
+        if g.get("sites"):
+            parts.append("website" if len(g["sites"]) == 1 or g["apps"] else "websites")
+        return " + ".join(parts)
+
+    def toggle(name):
+        want = bool(tick_vars[name].get())
+        s, _ = read_status()
+        if s and s.get("active") and not want:
+            tick_vars[name].set(1)
+            messagebox.showinfo("Focus Lock", f"{name} stays blocked until this focus session ends.")
+            return
+        send("toggle", name=name, on=want)
+        soon()
+
+    def remove(name):
+        s, _ = read_status()
+        if s and s.get("active"):
+            messagebox.showinfo("Focus Lock", f"{name} stays blocked until this focus session ends.")
+            return
+        if messagebox.askyesno("Focus Lock", f"Take {name} off the list?"):
+            send("remove", name=name)
+            soon()
+
+    def draw(groups, active):
+        for w in rows.winfo_children():
+            w.destroy()
+        tick_vars.clear()
+        for i, g in enumerate(groups):
+            if i:
+                tk.Frame(rows, bg=C["border"], height=1).pack(fill="x", padx=10)
+            r = tk.Frame(rows, bg=C["card"])
+            r.pack(fill="x")
+            v = tk.IntVar(value=1 if g.get("on", True) else 0)
+            tick_vars[g["name"]] = v
+            t = Tick(r, v, command=lambda n=g["name"]: toggle(n))
+            t.pack(side="left", padx=(10, 10), pady=8)
+            a = tk.Label(r, text=g["name"], font=font, bg=C["card"], fg=fg)
+            a.pack(side="left")
+            b = tk.Label(r, text=describe(g), font=small, bg=C["card"], fg=C["faint"])
+            b.pack(side="left", padx=(8, 0))
+            for w in (r, a, b):
+                w.bind("<Button-1>", lambda e, t=t: t.click())
+            Btn(r, "\u00d7", kind="ghost", size="sm", state="disabled" if active else "normal",
+                command=lambda n=g["name"]: remove(n)).pack(side="right", padx=(0, 6))
+            hoverable(r)
+
+    def add_site():
+        site = clean_site(site_in.get())
+        if not site:
+            messagebox.showinfo("Focus Lock", "Type a website, like youtube.com or a link to it.")
+            return
+        send("add_site", site=site)
+        site_in.delete(0, "end")
+        soon()
+
+    add_btn.configure(command=add_site)
+    site_in.bind("<Return>", lambda e: add_site())
+
+    # ---- saved sets of ticks
+    def use_preset(name):
+        send("apply_preset", name=name)
+        # show it now; the service confirms a moment later (mid-session a set only adds blocks, same as the service)
+        s = last["s"] or {}
+        names = (s.get("presets") or {}).get(name)
+        if names is not None and tick_vars:
+            active = bool(s.get("active"))
+            for n, v in tick_vars.items():
+                want = n in names
+                if want or not (active and v.get()):
+                    v.set(1 if want else 0)
+            groups = [{"name": n, "on": bool(v.get())} for n, v in tick_vars.items()]
+            draw_presets(s.get("presets") or {}, matching_preset({"groups": groups, "presets": s.get("presets") or {}}))
+        soon()
+
+    def save_preset():
+        name = simpledialog.askstring("Save set", "Name for the boxes ticked now (an existing name is replaced):",
+                                      parent=root)
+        if name and name.strip():
+            send("save_preset", name=name.strip())
+            soon()
+
+    def delete_preset():
+        s, _ = read_status()
+        names = list((s or {}).get("presets") or {})
+        if not names:
+            return
+        name = simpledialog.askstring("Delete set", "Type the set to delete:\n" + "\n".join(names), parent=root)
+        if name and name.strip() in names:
+            send("delete_preset", name=name.strip())
+            soon()
+
+    def draw_presets(presets, current):
+        for w in prow.winfo_children():
+            w.destroy()
+        tk.Label(prow, text="Sets", font=small, bg=C["card"], fg=C["faint"]).pack(side="left", padx=(0, 4))
+        for name in presets:
+            Btn(prow, ("\u2713 " if name == current else "") + name, kind="chip_on" if name == current else "secondary",
+                size="sm", command=lambda n=name: use_preset(n)).pack(side="left", padx=(4, 0))
+        Btn(prow, "Delete...", kind="ghost", size="sm", command=delete_preset).pack(side="right")
+        Btn(prow, "Save as set...", kind="ghost", size="sm", command=save_preset).pack(side="right", padx=(0, 2))
+
+    def stop():
+        s, _ = read_status()
+        if not s:
+            return
+        if s.get("stop_at"):
+            if messagebox.askyesno("Focus Lock", "Cancel stopping and keep focusing?"):
+                send("cancel_stop")
+            return
+        phrase = s["stop_phrase"]
+        typed = simpledialog.askstring(
+            "Stop early",
+            f"Type this exactly to stop. Sites unblock {s['stop_wait_minutes']} minutes after.\n\n{phrase}",
+            parent=root)
+        if typed is None:
+            return
+        if typed.strip().lower() != phrase.strip().lower():
+            messagebox.showinfo("Focus Lock", "That does not match, so focus stays on.")
+            return
+        send("stop", phrase=typed)
+        soon()
+
+    stop_btn.configure(command=stop)
+
+    last = {"s": None}
+
+    def refresh():
+        s, err = read_status()
+        last["s"] = s
+        is_on = bool(s and s.get("active"))
+        big.configure(text=status_text(s, err), fg=C["on"] if is_on else fg)
+        dot.itemconfigure(dot_id, fill=C["on"] if is_on else (C["danger"] if err else C["faint"]))
+        note.configure(text=(s or {}).get("note") or "")
+        if not s:
+            return
+        active = s["active"]
+        stop_btn.configure(state="normal" if active else "disabled",
+                           text="Cancel stopping" if s.get("stop_at") else "Stop early...")
+        start_btn.configure(text="Focus longer" if active else "Start focus")
+        modes = s.get("modes") or []
+        cur = (s.get("mode") or {}).get("name")
+        mkey = json.dumps([modes, active, cur], sort_keys=True)
+        if mkey != modes_now["key"]:
+            modes_now["list"], modes_now["key"] = modes, mkey
+            draw_modes(modes, active, cur)
+        if cur and active and guard_quiet():
+            start_guard()  # it was closed; a second copy would exit at once anyway
+        groups = s.get("groups") or groups_from_lists(s.get("sites", []), s.get("apps", []))
+        presets = s.get("presets") or {}
+        key = json.dumps([groups, presets], sort_keys=True)
+        if key != shown["key"] or active != shown["active"]:
+            shown["key"], shown["active"] = key, active
+            draw(groups, active)
+            draw_presets(presets, matching_preset({"groups": groups, "presets": presets}))
+
+    def soon(tries=40):
+        """After a click: redraw the moment the service has answered (it wakes within 0.1 s), checking every 50 ms."""
+        stamp = status_stamp()
+
+        def check(left):
+            if status_stamp() != stamp or left <= 0:
+                refresh()
+            else:
+                root.after(50, check, left - 1)
+        root.after(50, check, tries)
+
+    def loop():
+        refresh()
+        root.after(3000, loop)
+
+    loop()
+    root.mainloop()
+
+
+# ---------------------------------------------------------------- install / uninstall
+
+def is_admin():
+    if IS_WIN:
+        import ctypes
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:  # noqa: BLE001
+            return False
+    return os.geteuid() == 0
+
+
+def relaunch_elevated(args):
+    """Windows: copy this folder somewhere local (an elevated process may not see the share) and rerun as admin."""
+    import ctypes
+    tmp = Path(tempfile.gettempdir()) / "FocusLock-setup"
+    tmp.mkdir(exist_ok=True)
+    shutil.copy2(__file__, tmp / "focus_lock.py")
+    if src_config().exists():
+        shutil.copy2(src_config(), tmp / src_config().name)
+    params = f'"{tmp / "focus_lock.py"}" ' + " ".join(args) + " --pause"
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, str(tmp), 1)
+    if rc <= 32:
+        sys.exit("Windows did not give admin rights (the permission box was declined).")
+    print("A permission window opened; the install finishes in that window.")
+
+
+def pythonw():
+    p = Path(sys.executable)
+    w = p.with_name("pythonw.exe")
+    return str(w if w.exists() else p)
+
+
+TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Blocks distracting sites and apps during focus time. Remove with: python focus_lock.py uninstall</Description></RegistrationInfo>
+  <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{cmd}</Command><Arguments>{args}</Arguments><WorkingDirectory>{wd}</WorkingDirectory></Exec></Actions>
+</Task>
+"""
+
+
+# Runs at sign-in as whoever signs in (BUILTIN\\Users), in their desktop session.
+GUARD_XML = TASK_XML.replace(
+    "<Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>",
+    "<Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>").replace(
+    "<UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel>",
+    "<GroupId>S-1-5-32-545</GroupId><RunLevel>LeastPrivilege</RunLevel>").replace(
+    "Blocks distracting sites and apps during focus time.",
+    "Keeps the focus mode's app in front during a Focus Lock session.")
+
+
+def xml_escape(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def install():
+    HOME.mkdir(parents=True, exist_ok=True)
+    REQUESTS.mkdir(exist_ok=True)
+    shutil.copy2(__file__, HOME / "focus_lock.py")
+    src_cfg = src_config()
+    if src_cfg.exists() and src_cfg.resolve() != CONFIG.resolve():
+        new_cfg = read_json(src_cfg, {})
+        old = read_json(CONFIG, None)
+        if old:  # keep what was added and ticked in the window
+            og = old.get("groups") or groups_from_lists(old.get("sites", []), old.get("apps", []))
+            names = {g["name"] for g in og}
+            new_cfg["groups"] = og + [g for g in new_cfg.get("groups", []) if g["name"] not in names]
+            if old.get("presets"):  # keep his saved sets
+                new_cfg["presets"] = {**new_cfg.get("presets", {}), **old["presets"]}
+            if old.get("modes"):  # keep focus apps added in the window
+                mine = {m["name"] for m in old["modes"]}
+                new_cfg["modes"] = old["modes"] + [m for m in new_cfg.get("modes", []) if m["name"] not in mine]
+        new_cfg.pop("sites", None)
+        new_cfg.pop("apps", None)
+        write_json(CONFIG, new_cfg)
+    load_config(CONFIG)  # fail early on a broken config
+    if IS_WIN:
+        # Users may drop request files; only admins can change the program or config.
+        run(["icacls", str(REQUESTS), "/grant", "*S-1-5-32-545:(OI)(CI)M"])
+        run(["schtasks", "/End", "/TN", TASK_NAME])
+        xml = TASK_XML.format(cmd=xml_escape(pythonw()),
+                              args=xml_escape(f'"{HOME / "focus_lock.py"}" daemon'),
+                              wd=xml_escape(str(HOME)))
+        xml_file = HOME / "task.xml"
+        xml_file.write_text(xml, encoding="utf-16")
+        r = run(["schtasks", "/Create", "/TN", TASK_NAME, "/XML", str(xml_file), "/F"])
+        if r.returncode:
+            sys.exit("Could not create the scheduled task: " + (r.stderr or r.stdout))
+        run(["schtasks", "/Run", "/TN", TASK_NAME])
+        # The guard (keeps a focus mode's app in front) must run as the signed-in user, not SYSTEM.
+        gxml = GUARD_XML.format(cmd=xml_escape(pythonw()),
+                                args=xml_escape(f'"{HOME / "focus_lock.py"}" guard'),
+                                wd=xml_escape(str(HOME)))
+        gfile = HOME / "guard-task.xml"
+        gfile.write_text(gxml, encoding="utf-16")
+        r = run(["schtasks", "/Create", "/TN", GUARD_TASK, "/XML", str(gfile), "/F"])
+        if r.returncode:
+            print("Could not create the guard task (focus modes still work from the window): " + (r.stderr or r.stdout))
+        public = Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "Desktop" / "Focus Lock.lnk"
+        ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}');"
+              "$s.TargetPath='{exe}';$s.Arguments='\"{py}\" ui';$s.WorkingDirectory='{wd}';"
+              "$s.IconLocation='%SystemRoot%\\System32\\imageres.dll,77';$s.Save()").format(
+            lnk=public, exe=pythonw(), py=HOME / "focus_lock.py", wd=HOME)
+        run(["powershell", "-NoProfile", "-Command", ps])
+        print(f"Installed. Service: Task Scheduler '{TASK_NAME}' (SYSTEM). Shortcut: {public}")
+    elif IS_MAC:
+        os.chmod(REQUESTS, 0o1777)
+        plist = Path(f"/Library/LaunchDaemons/{MAC_LABEL}.plist")
+        plist.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{MAC_LABEL}</string>
+<key>ProgramArguments</key><array><string>{sys.executable}</string><string>{HOME / 'focus_lock.py'}</string><string>daemon</string></array>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+</dict></plist>
+""")
+        run(["launchctl", "bootout", "system", str(plist)])
+        run(["launchctl", "bootstrap", "system", str(plist)])
+        agent = Path(f"/Library/LaunchAgents/{MAC_LABEL}.guard.plist")
+        agent.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{MAC_LABEL}.guard</string>
+<key>ProgramArguments</key><array><string>{sys.executable}</string><string>{HOME / 'focus_lock.py'}</string><string>guard</string></array>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+</dict></plist>
+""")
+        print(f"Installed. Service: {plist}. Window: python3 '{HOME / 'focus_lock.py'}' ui")
+    else:
+        sys.exit("Windows and macOS only.")
+    wait_for_update(None, 15)
+    s, err = read_status()
+    print(status_text(s, err))
+
+
+def uninstall():
+    if IS_WIN:
+        run(["schtasks", "/End", "/TN", TASK_NAME])
+        run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"])
+        run(["schtasks", "/End", "/TN", GUARD_TASK])
+        run(["schtasks", "/Delete", "/TN", GUARD_TASK, "/F"])
+        lnk = Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "Desktop" / "Focus Lock.lnk"
+        lnk.unlink(missing_ok=True)
+    elif IS_MAC:
+        plist = Path(f"/Library/LaunchDaemons/{MAC_LABEL}.plist")
+        run(["launchctl", "bootout", "system", str(plist)])
+        plist.unlink(missing_ok=True)
+        Path(f"/Library/LaunchAgents/{MAC_LABEL}.guard.plist").unlink(missing_ok=True)
+    time.sleep(1)
+    st = read_json(STATE, {})
+    set_hosts([])
+    set_policy([], st)
+    flush_dns()
+    if st.get("session_start"):
+        log_session(parse(st["session_start"]), now(), st.get("session_kind", ""), True)
+    for p in [STATE, STATUS, HOME / "task.xml", HOME / "guard-task.xml", HOME / "focus_lock.py"]:
+        Path(p).unlink(missing_ok=True)
+    shutil.rmtree(REQUESTS, ignore_errors=True)
+    print(f"Removed. Sites unblocked. Session log kept at {LOG}.")
+
+
+# ---------------------------------------------------------------- self test
+
+def selftest():
+    cfg = load_config(src_config())
+    assert not [b for b in cfg["schedule"] if not b.get("off")], "config should have no schedule"
+    cfg["schedule"] = [{"days": "Mon-Fri", "from": "10:00", "to": "12:30"}]  # the feature still works if turned on
+    tmpd = Path(tempfile.mkdtemp())
+    hosts = tmpd / "hosts"
+    hosts.write_text("127.0.0.1 localhost\n# my line\n", encoding="utf-8")
+    st = {}
+    globals()["LOG"], globals()["ERRLOG"] = tmpd / "sessions.csv", tmpd / "errors.log"
+    tue10 = dt.datetime(2026, 12, 8, 10, 30)  # a Tuesday
+    sat = dt.datetime(2026, 12, 5, 15, 0)
+
+    s = tick(cfg, st, sat, hosts, do_policy=False, do_apps=False)
+    assert not s["active"] and MARK_BEGIN not in hosts.read_text(), "Saturday should be free"
+    s = tick(cfg, st, tue10, hosts, do_policy=False, do_apps=False)
+    body = hosts.read_text()
+    assert s["active"] and "0.0.0.0 www.youtube.com" in body and "# my line" in body, body
+    tick(cfg, st, tue10, hosts, do_policy=False, do_apps=False)
+    assert hosts.read_text().count(MARK_BEGIN) == 1, "block must not repeat"
+    # stop early with the wrong phrase: nothing happens
+    st["stop_at"] = None
+    global REQUESTS, LOG, ERRLOG
+    saved = REQUESTS
+    REQUESTS = tmpd / "req"
+    LOG, ERRLOG = tmpd / "sessions.csv", tmpd / "errors.log"  # never touch the real log
+    REQUESTS.mkdir()
+    (REQUESTS / "1.json").write_text(json.dumps({"action": "stop", "phrase": "nope"}))
+    tick(cfg, st, tue10, hosts, do_policy=False, do_apps=False)
+    assert not st.get("stop_at")
+    (REQUESTS / "2.json").write_text(json.dumps({"action": "stop", "phrase": cfg["stop_phrase"]}))
+    s = tick(cfg, st, tue10, hosts, do_policy=False, do_apps=False)
+    assert st.get("stop_at") and s["active"], "stop waits"
+    later = tue10 + dt.timedelta(minutes=int(cfg["stop_wait_minutes"]) + 1)
+    s = tick(cfg, st, later, hosts, do_policy=False, do_apps=False)
+    assert not s["active"] and MARK_BEGIN not in hosts.read_text(), "block lifted after wait"
+    # focus now on a Saturday
+    (REQUESTS / "3.json").write_text(json.dumps({"action": "start", "minutes": 25}))
+    s = tick(cfg, st, sat, hosts, do_policy=False, do_apps=False)
+    assert s["active"] and s["kind"] == "focus now"
+    s = tick(cfg, st, sat + dt.timedelta(minutes=26), hosts, do_policy=False, do_apps=False)
+    assert not s["active"]
+    # sites: add any time, remove only while free
+    cfgp = tmpd / "config.json"
+    (REQUESTS / "4.json").write_text(json.dumps({"action": "add_site", "site": "https://www.Facebook.com/watch"}))
+    tick(cfg, st, sat, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    saved_cfg = json.loads(cfgp.read_text())
+    assert any(g["name"] == "facebook.com" for g in saved_cfg["groups"]) and "sites" not in saved_cfg
+    (REQUESTS / "5.json").write_text(json.dumps({"action": "start", "minutes": 30}))
+    tick(cfg, st, sat, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert "0.0.0.0 www.facebook.com" in hosts.read_text()
+    (REQUESTS / "6.json").write_text(json.dumps({"action": "remove_site", "site": "youtube.com"}))
+    s = tick(cfg, st, sat, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert "youtube.com" in cfg["sites"] and s["note"], "no removing while focused"
+    later = sat + dt.timedelta(minutes=31)
+    tick(cfg, st, later, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    (REQUESTS / "7.json").write_text(json.dumps({"action": "remove_site", "site": "facebook.com"}))
+    tick(cfg, st, later, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert "facebook.com" not in cfg["sites"]
+    # tick boxes: Discord off = no discord.com, no Discord.exe; can't untick mid-session
+    (REQUESTS / "8.json").write_text(json.dumps({"action": "toggle", "name": "Discord", "on": False}))
+    tick(cfg, st, later, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert "discord.com" not in cfg["sites"] and "Discord.exe" not in cfg["apps"], cfg["apps"]
+    assert "steam.exe" in cfg["apps"]
+    (REQUESTS / "9.json").write_text(json.dumps({"action": "start", "minutes": 20}))
+    tick(cfg, st, later, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert "discord.com" not in hosts.read_text() and "0.0.0.0 youtube.com" in hosts.read_text()
+    (REQUESTS / "a.json").write_text(json.dumps({"action": "toggle", "name": "Steam", "on": False}))
+    s = tick(cfg, st, later, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert "steam.exe" in cfg["apps"] and s["note"], "no unticking mid-session"
+    (REQUESTS / "b.json").write_text(json.dumps({"action": "toggle", "name": "Discord", "on": True}))
+    tick(cfg, st, later, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert "0.0.0.0 discord.com" in hosts.read_text() and "Discord.exe" in cfg["apps"], "ticking on works mid-session"
+    # saved sets: Light = all but Discord; mid-session a set can only add blocks
+    assert set(cfg["presets"]) >= {"Deep work", "Light"} and "Discord" not in cfg["presets"]["Light"]
+    s = tick(cfg, st, later + dt.timedelta(minutes=30), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert not s["active"]
+    (REQUESTS / "c.json").write_text(json.dumps({"action": "apply_preset", "name": "Light"}))
+    tick(cfg, st, later + dt.timedelta(minutes=30), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert "Discord.exe" not in cfg["apps"] and "steam.exe" in cfg["apps"]
+    assert matching_preset(cfg) == "Light"
+    (REQUESTS / "d.json").write_text(json.dumps({"action": "toggle", "name": "Netflix", "on": False}))
+    (REQUESTS / "e.json").write_text(json.dumps({"action": "save_preset", "name": "  Study   time "}))
+    tick(cfg, st, later + dt.timedelta(minutes=30), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert "Study time" in cfg["presets"] and "Netflix" not in cfg["presets"]["Study time"]
+    assert matching_preset(cfg) == "Study time"
+    assert "Study time" in json.loads(cfgp.read_text())["presets"]
+    t2 = later + dt.timedelta(minutes=31)
+    (REQUESTS / "f.json").write_text(json.dumps({"action": "start", "minutes": 10}))
+    (REQUESTS / "g.json").write_text(json.dumps({"action": "apply_preset", "name": "Deep work"}))
+    tick(cfg, st, t2, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert "Discord.exe" in cfg["apps"] and "0.0.0.0 netflix.com" in hosts.read_text(), "adding mid-session ok"
+    (REQUESTS / "h.json").write_text(json.dumps({"action": "apply_preset", "name": "Study time"}))
+    s = tick(cfg, st, t2, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert "netflix.com" in cfg["sites"] and "Netflix" in s["note"], "no loosening mid-session"
+    (REQUESTS / "i.json").write_text(json.dumps({"action": "delete_preset", "name": "Study time"}))
+    tick(cfg, st, t2, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert "Study time" not in cfg["presets"]
+    # focus modes: Editing opens Resolve and keeps it in front, for that session only
+    t3 = t2 + dt.timedelta(minutes=11)
+    s = tick(cfg, st, t3, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert not s["active"] and s["mode"] is None
+    ed = find_mode(cfg, "Editing")
+    assert ed and mode_target(ed, win=True) == (ed["windows"], "resolve.exe")
+    assert mode_target(ed, win=False)[1] == "davinci resolve"
+    (REQUESTS / "j.json").write_text(json.dumps({"action": "start", "minutes": 60, "mode": "Editing"}))
+    s = tick(cfg, st, t3, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert s["active"] and s["mode"]["name"] == "Editing" and s["kind"] == "focus now: Editing", s["kind"]
+    (REQUESTS / "k.json").write_text(json.dumps({"action": "start", "minutes": 90, "mode": "Nope"}))
+    s = tick(cfg, st, t3, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert s["mode"]["name"] == "Editing", "unknown mode ignored, session made longer"
+    (REQUESTS / "l.json").write_text(json.dumps({"action": "remove_mode", "name": "Editing"}))
+    s = tick(cfg, st, t3, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert find_mode(cfg, "Editing") and s["note"], "no removing the mode in use"
+    (REQUESTS / "m.json").write_text(json.dumps({"action": "add_mode", "name": "Coding",
+                                                  "path": "C:\\Code\\Code.exe", "app_name": "VS Code"}))
+    (REQUESTS / "n.json").write_text(json.dumps({"action": "start", "minutes": 5, "mode": "Coding"}))
+    s = tick(cfg, st, t3, hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert find_mode(cfg, "Coding") and s["mode"]["name"] == "Editing" and s["note"], "no switching mode mid-session"
+    assert any(m["name"] == "Coding" for m in json.loads(cfgp.read_text())["modes"])
+    s = tick(cfg, st, t3 + dt.timedelta(minutes=91), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert not s["active"] and s["mode"] is None and st["mode"] is None, "mode ends with the session"
+    (REQUESTS / "o.json").write_text(json.dumps({"action": "start", "minutes": 5}))
+    s = tick(cfg, st, t3 + dt.timedelta(minutes=92), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert s["active"] and s["mode"] is None, "plain session has no mode"
+    (REQUESTS / "p.json").write_text(json.dumps({"action": "remove_mode", "name": "Coding"}))
+    tick(cfg, st, t3 + dt.timedelta(minutes=92), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
+    assert not find_mode(cfg, "Coding")
+    allow = ed["allow"]
+    for fg, cls, want in [("Resolve.exe", "Qt5QWindowIcon", "ok"), ("chrome.exe", "Chrome_WidgetWin_1", "push"),
+                          ("explorer.exe", "CabinetWClass", "ok"), ("explorer.exe", "WorkerW", "front"),
+                          ("explorer.exe", "Shell_TrayWnd", "ok"), ("Discord.exe", "", "push"),
+                          ("Taskmgr.exe", "", "ok"), ("pythonw.exe", "TkTopLevel", "ok"), (None, None, "ok"),
+                          ("ApplicationFrameHost.exe", "", "push")]:
+        assert guard_action(fg, cls, "resolve.exe", allow) == want, (fg, cls)
+    assert guard_action("finder", "", "davinci resolve", allow) == "ok"
+    assert guard_action("google chrome", "", "davinci resolve", allow) == "push"
+    assert app_label("C:\\Program Files\\Blackmagic Design\\DaVinci Resolve\\Resolve.exe") == "Resolve"
+    assert app_label("/Applications/DaVinci Resolve.app") == "DaVinci Resolve"
+    assert "<GroupId>S-1-5-32-545</GroupId>" in GUARD_XML and "<LogonTrigger>" in GUARD_XML
+    # old flat config converts to groups
+    g = groups_from_lists(["youtube.com", "youtu.be", "example.org"], ["steam.exe", "foo.exe"])
+    assert [x["name"] for x in g] == ["YouTube", "Steam", "example.org", "foo.exe"], g
+    # typed lengths
+    t0 = dt.datetime(2026, 12, 7, 14, 0)
+    for text, want in [("45", 45), ("45m", 45), ("1h30", 90), ("2h", 120), ("3:30 pm", 90),
+                       ("15:30", 90), ("3:30", 90), ("9 am", 19 * 60), ("9:00 am", 19 * 60), ("abc", None)]:
+        got = parse_length(text, t0)
+        assert got == want, (text, got, want)
+    REQUESTS = saved
+    assert hosts.read_text().startswith("127.0.0.1 localhost")
+    shutil.rmtree(tmpd)
+    print("selftest ok:", len(domains(cfg)), "host names;", "schedule:",
+          "; ".join(f"{b['days']} {b['from']}-{b['to']}" for b in cfg["schedule"] if not b.get("off")))
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    args = [a for a in sys.argv[1:] if a != "--pause"]
+    pause = "--pause" in sys.argv
+    cmd = args[0] if args else "ui"
+    try:
+        if cmd in ("install", "uninstall"):
+            if not is_admin():
+                if IS_WIN:
+                    relaunch_elevated([cmd])
+                    return
+                sys.exit(f"Run with sudo: sudo python3 {__file__} {cmd}")
+            install() if cmd == "install" else uninstall()
+        elif cmd == "daemon":
+            daemon()
+        elif cmd == "ui":
+            ui()
+        elif cmd == "guard":
+            guard()
+        elif cmd == "start":
+            rest, mode = args[1:], None
+            if "--mode" in rest:
+                i = rest.index("--mode")
+                mode, rest = " ".join(rest[i + 1:]), rest[:i]
+            send("start", minutes=parse_length(" ".join(rest) or "50") or 50, mode=mode)
+            if mode:
+                start_guard()
+            prev = read_json(STATUS, {}).get("updated")
+            wait_for_update(prev)
+            print(status_text(*read_status()))
+        elif cmd == "stop":
+            s, _ = read_status()
+            phrase = s["stop_phrase"] if s else load_config()["stop_phrase"]
+            typed = input(f'Type "{phrase}" to stop: ')
+            send("stop", phrase=typed)
+            prev = read_json(STATUS, {}).get("updated")
+            wait_for_update(prev)
+            print(status_text(*read_status()))
+        elif cmd == "status":
+            print(status_text(*read_status()))
+        elif cmd == "selftest":
+            selftest()
+        else:
+            print(__doc__)
+    finally:
+        if pause and IS_WIN:
+            input("\nPress Enter to close.")
+
+
+if __name__ == "__main__":
+    main()

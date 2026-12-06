@@ -1,0 +1,7 @@
+# personal copy: your own config, notes and backups stay local
+config.json
+NOTES.md
+*.bak-*
+__pycache__/
+_preview/
+.DS_Store
