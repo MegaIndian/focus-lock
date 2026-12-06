@@ -320,6 +320,11 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, creationflags=flags, **kw)
 
 
+def hm(t):
+    """'3:05 PM', not '03:05 PM'."""
+    return t.strftime("%I:%M %p").lstrip("0")
+
+
 def fmt_minutes(seconds):
     m = max(0, int(round(seconds / 60)))
     return f"{m // 60} h {m % 60:02d} min" if m >= 60 else f"{m} min"
@@ -1177,15 +1182,15 @@ def pomo_message(s):
     p = s.get("pomodoro")
     if not p:
         if s.get("active"):
-            return "Pomodoro done", f"All rounds done. Focus stays on until {parse(s['until']):%I:%M %p}."
+            return "Pomodoro done", f"All rounds done. Focus stays on until {hm(parse(s['until']))}."
         return "Pomodoro over", "Sites are unblocked."
     end = parse(p["phase_end"])
     mins = fmt_minutes((end - now()).total_seconds())
     if p["phase"] == "break":
         what = "Long break" if p.get("long") else "Break"
         free = "Sites are unblocked." if p.get("free_breaks") else "Stand up, look away, get water."
-        return f"{what}: {mins}", f"Round {p['round']} of {p['rounds']} done. {free} Back at {end:%I:%M %p}."
-    return f"Round {p['round']} of {p['rounds']}: focus", f"Focus for {mins}, until {end:%I:%M %p}."
+        return f"{what}: {mins}", f"Round {p['round']} of {p['rounds']} done. {free} Back at {hm(end)}."
+    return f"Round {p['round']} of {p['rounds']}: focus", f"Focus for {mins}, until {hm(end)}."
 
 
 def pomo_announce(s, seen, fresh=True):
@@ -1353,22 +1358,25 @@ def status_text(s, err):
     if p:
         left = fmt_minutes((parse(p["phase_end"]) - t).total_seconds())
         if p["phase"] == "break":
-            what = "LONG BREAK" if p.get("long") else "BREAK"
-            line = f"{what}: {left} left. Round {p['round'] + 1} of {p['rounds']} at {parse(p['phase_end']):%I:%M %p}"
+            what = "Long break" if p.get("long") else "Break"
+            line = f"{what}: {left} left"
+            sub = (f"Round {p['round'] + 1} of {p['rounds']} at {hm(parse(p['phase_end']))}, "
+                   f"done {hm(parse(s['until']))}")
         else:
-            line = f"ROUND {p['round']} OF {p['rounds']}: {left} of focus left"
-        line += f"\nPomodoro ends {parse(s['until']):%I:%M %p}"
+            line = f"Round {p['round']} of {p['rounds']}: {left} left"
+            sub = f"Break at {hm(parse(p['phase_end']))}, done {hm(parse(s['until']))}"
+        line += "\n" + sub
         if s.get("stop_at"):
             line += f"\nStopping in {fmt_minutes((parse(s['stop_at']) - t).total_seconds())}"
     elif s["active"]:
         left = (parse(s["until"]) - t).total_seconds()
-        line = f"FOCUS ON ({s['kind']}): {fmt_minutes(left)} left, until {parse(s['until']):%I:%M %p}"
+        line = f"FOCUS ON ({s['kind']}): {fmt_minutes(left)} left, until {hm(parse(s['until']))}"
         if s.get("stop_at"):
             line += f"\nStopping in {fmt_minutes((parse(s['stop_at']) - t).total_seconds())}"
     else:
         line = "Not blocking. Pick a time to start."
         if s.get("next_block"):
-            line += f" Next scheduled block {parse(s['next_block']):%a %I:%M %p}."
+            line += f" Next scheduled block {parse(s['next_block']):%a} {hm(parse(s['next_block']))}."
     return (err + "\n" if err else "") + line
 
 
@@ -1440,7 +1448,7 @@ def ui():
 
     root = tk.Tk()
     root.title("Focus Lock")
-    root.geometry("540x980")
+    root.geometry("540x960")
     root.minsize(440, 640)
     root.configure(bg=bg)
 
@@ -1817,19 +1825,40 @@ def ui():
         Btn(nrow, "+ Add app...", command=never_add, kind="ghost", size="sm",
             state="disabled" if active else "normal").pack(side="left")
 
-    # ---- set a time
-    time_card = Card(page, "Focus for how long, or until when?")
+    # ---- set a time: two tabs, Timer (how long / until when) and Pomodoro (focus, break, repeat)
+    time_card = Card(page)
     time_card.pack(fill="x", pady=(12, 0))
-    row = tk.Frame(time_card.body, bg=C["card"])
+    thead = tk.Frame(time_card.body, bg=C["card"])
+    thead.pack(fill="x", pady=(0, 10))
+    tab = {"cur": "timer", "btns": {}}
+    timer_panel = tk.Frame(time_card.body, bg=C["card"])
+    pomo_panel = tk.Frame(time_card.body, bg=C["card"])
+
+    def show_tab(name):
+        tab["cur"] = name
+        for k, b in tab["btns"].items():
+            b.configure(kind="chip_on" if k == name else "ghost")
+        timer_panel.pack_forget()
+        pomo_panel.pack_forget()
+        (timer_panel if name == "timer" else pomo_panel).pack(fill="x")
+
+    for key, label in (("timer", "Timer"), ("pomo", "Pomodoro")):
+        b = Btn(thead, label, kind="ghost", size="sm", command=lambda k=key: show_tab(k))
+        b.pack(side="left", padx=(0, 4))
+        tab["btns"][key] = b
+    stop_btn = Btn(thead, "Stop early...", kind="danger", size="sm", state="disabled")
+    stop_btn.pack(side="right")
+
+    row = tk.Frame(timer_panel, bg=C["card"])
     row.pack(fill="x")
     length = entry(row, 14, 12)
     length.pack(side="left", ipady=5, ipadx=6)
     length.insert(0, "50")
     start_btn = Btn(row, "Start focus", kind="primary", minwidth=120)
     start_btn.pack(side="left", padx=(8, 0))
-    tk.Label(time_card.body, text="Examples: 45   1h30   3:30 pm", font=small, bg=C["card"],
+    tk.Label(timer_panel, text="How long or until when: 45   1h30   3:30 pm", font=small, bg=C["card"],
              fg=C["faint"]).pack(anchor="w", pady=(6, 0))
-    quick = tk.Frame(time_card.body, bg=C["card"])
+    quick = tk.Frame(timer_panel, bg=C["card"])
     quick.pack(fill="x", pady=(10, 0))
 
     def picked_mode():
@@ -1858,7 +1887,7 @@ def ui():
             messagebox.showinfo("Focus Lock", "Type minutes (45), hours (1h30) or an end time (3:30 pm).")
             return
         until = now() + dt.timedelta(minutes=mins)
-        msg = f"Block sites until {until:%I:%M %p} ({fmt_minutes(mins * 60)})?"
+        msg = f"Block sites until {hm(until)} ({fmt_minutes(mins * 60)})?"
         m, extra = picked_mode()
         if m is False:
             return
@@ -1874,13 +1903,8 @@ def ui():
     for m in (25, 50, 90):
         Btn(quick, f"{m} min", command=lambda m=m: start_with(str(m)), minwidth=70).pack(side="left", padx=(0, 6))
 
-    stop_btn = Btn(quick, "Stop early...", kind="danger", state="disabled")
-    stop_btn.pack(side="right")
-
     # ---- pomodoro: focus, break, repeat (Sahil, 2026-12-06)
-    pomo_card = Card(page, "Pomodoro", "focus, break, repeat")
-    pomo_card.pack(fill="x", pady=(12, 0))
-    pb = pomo_card.body
+    pb = pomo_panel
     pomo_in = {}
     pomo_free = tk.IntVar(value=0)
     pomo_state = {"loaded": False, "active": None}
@@ -1919,28 +1943,33 @@ def ui():
     pr2 = tk.Frame(pb, bg=C["card"])
     pr2.pack(fill="x", pady=(8, 0))
     pomo_field(pr2, "long_break", "Long break", "min", first=True)
-    pomo_field(pr2, "long_every", "after every", "rounds")
+    pomo_field(pr2, "long_every", "every", "rounds")
     pr3 = tk.Frame(pb, bg=C["card"])
-    pr3.pack(fill="x", pady=(8, 0))
-    free_tick = Tick(pr3, pomo_free, command=lambda: pomo_sum())
-    free_tick.pack(side="left", padx=(0, 8))
-    free_lbl = tk.Label(pr3, text="Unblock sites on breaks", font=font, bg=C["card"], fg=fg)
-    free_lbl.pack(side="left")
-    free_lbl.bind("<Button-1>", lambda e: free_tick.click())
-    tk.Label(pr3, text="(the focus app always lets go on a break)", font=small, bg=C["card"],
-             fg=C["faint"]).pack(side="left", padx=(8, 0))
-    pr4 = tk.Frame(pb, bg=C["card"])
-    pr4.pack(fill="x", pady=(10, 0))
+    pr3.pack(fill="x", pady=(10, 0))
     for label, vals in (("25 / 5", {"work": 25, "short_break": 5, "long_break": 15, "long_every": 4, "rounds": 4}),
                         ("50 / 10", {"work": 50, "short_break": 10, "long_break": 30, "long_every": 3, "rounds": 3})):
-        Btn(pr4, label, size="sm", command=lambda v=vals: pomo_fill({**v, "free_breaks": bool(pomo_free.get())})
+        Btn(pr3, label, size="sm", command=lambda v=vals: pomo_fill({**v, "free_breaks": bool(pomo_free.get())})
             ).pack(side="left", padx=(0, 6))
-    pomo_btn = Btn(pr4, "Start Pomodoro", kind="primary", minwidth=130)
+    free_tick = Tick(pr3, pomo_free, command=lambda: pomo_sum())
+    free_tick.pack(side="left", padx=(8, 6))
+    free_lbl = tk.Label(pr3, text="Sites free on breaks", font=small, bg=C["card"], fg=fg)
+    free_lbl.pack(side="left")
+    free_lbl.bind("<Button-1>", lambda e: free_tick.click())
+    pomo_btn = Btn(pr3, "Start Pomodoro", kind="primary")
     pomo_btn.pack(side="right")
     pomo_note = tk.Label(pb, text="", font=small, bg=C["card"], fg=C["faint"], justify="left", wraplength=440)
     pomo_note.pack(anchor="w", pady=(8, 0))
+    page.bind("<Configure>", lambda e: pomo_note.configure(wraplength=max(200, e.width - 40)), add="+")
+    show_tab("timer")
 
     def pomo_sum():
+        s = last["s"] or {}
+        if s.get("active"):
+            run = s.get("pomodoro")
+            pomo_note.configure(fg=C["faint"], text=(
+                f"Running: round {run['round']} of {run['rounds']}, the last round ends {hm(parse(s['until']))}."
+                if run else "A Pomodoro can start once this focus session ends."))
+            return
         p = pomo_read()
         if not p:
             pomo_note.configure(text="Type whole minutes in every box.", fg=C["warn"])
@@ -1949,7 +1978,7 @@ def ui():
         longs = sum(1 for ph, mins, r in pomo_plan(p) if ph == "break" and r % p["long_every"] == 0)
         txt = (f"{p['rounds']} x {p['work']} min focus, {p['short_break']} min breaks"
                + (f", {longs} long break{'s' if longs > 1 else ''} of {p['long_break']} min" if longs else "")
-               + f". {fmt_minutes(total * 60)} in all, ends {now() + dt.timedelta(minutes=total):%I:%M %p}.")
+               + f". {fmt_minutes(total * 60)} in all, ends {hm(now() + dt.timedelta(minutes=total))}.")
         pomo_note.configure(text=txt, fg=C["faint"])
 
     def start_pomodoro():
@@ -1970,7 +1999,7 @@ def ui():
         if m:
             extra += f" On breaks {mode_app(m)} lets go; it comes back when the next round starts."
         msg = (f"Start a Pomodoro: {p['rounds']} rounds of {p['work']} min with {p['short_break']} min breaks, "
-               f"until {now() + dt.timedelta(minutes=total):%I:%M %p} ({fmt_minutes(total * 60)})?\n\n{brk} "
+               f"until {hm(now() + dt.timedelta(minutes=total))} ({fmt_minutes(total * 60)})?\n\n{brk} "
                f"A chime and a note pop up at each switch. Stopping early still takes the sentence.")
         if not messagebox.askyesno("Focus Lock", msg + extra):
             return
@@ -1992,8 +2021,9 @@ def ui():
             free_tick.state = "disabled" if active else "normal"
             free_tick._safe_draw()
             pomo_btn.configure(state="disabled" if active else "normal")
-        if not active:
-            pomo_sum()  # keeps "ends at" current
+            if active and s.get("pomodoro") and tab["cur"] != "pomo":
+                show_tab("pomo")  # a running pomodoro shows its own tab
+        pomo_sum()  # keeps "ends at" current
 
     # ---- what to block: one tick box per thing
     block_card = Card(page, "Block during focus", "tick what you want", expand=True)
@@ -2737,7 +2767,7 @@ def selftest():
     assert s["active"] and s["pomodoro"]["phase"] == "focus" and s["pomodoro"]["round"] == 1, s["pomodoro"]
     assert s["mode"] and s["mode"]["name"] == "Editing" and "pomodoro 4x25/5" in s["kind"], s["kind"]
     assert "0.0.0.0 www.youtube.com" in hosts.read_text() and cfg["pomodoro"]["long_every"] == 2
-    assert "ROUND 1 OF 4" in status_text(s, None) and "Pomodoro ends" in status_text(s, None)
+    assert "Round 1 of 4" in status_text(s, None) and "Break at 9:25 AM" in status_text(s, None), status_text(s, None)
     s = tick(cfg, pst, pt + dt.timedelta(minutes=27), hosts, do_policy=False, do_apps=False, cfg_path=cfgp)
     assert s["active"] and s["pomodoro"]["phase"] == "break" and not s["pomodoro"]["long"], s["pomodoro"]
     assert s["mode"] is None and s["session_mode"] == "Editing", "the guard lets go on a break"
